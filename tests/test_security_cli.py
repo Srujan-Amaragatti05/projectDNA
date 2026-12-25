@@ -4,6 +4,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from projectdna.cli import app
@@ -327,6 +328,61 @@ def test_cli_security_write_commands_route_only_through_service_ipc(monkeypatch)
         "expires_at": "2035-01-01T00:00:00Z",
     }
     assert calls["ipc"][3][1] == {"grant_id": 11}
+
+
+def test_cli_grant_add_preserves_glob_path_pattern_from_real_argv(
+    monkeypatch, tmp_path: Path
+):
+    """Glob-valued --path options must not be expanded by Click's Windows argv handling."""
+    matching_dir = tmp_path / "projectdna" / "security"
+    matching_dir.mkdir(parents=True)
+    (matching_dir / "policy.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    captured = {}
+
+    def fake_ensure():
+        return None
+
+    def fake_send(action, payload=None, **_kwargs):
+        captured["action"] = action
+        captured["payload"] = payload
+        return {
+            "id": 11,
+            "client_id": payload["client_id"],
+            "project_id": 3,
+            "permission": payload["permission"],
+            "path_pattern": payload.get("path_pattern"),
+            "destination": payload.get("destination"),
+            "redaction_policy": payload["redaction_policy"],
+            "expires_at": payload.get("expires_at"),
+        }
+
+    monkeypatch.setattr("projectdna.cli.ensure_service_running", fake_ensure)
+    monkeypatch.setattr("projectdna.cli.send_ipc_request", fake_send)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "dna",
+            "grant",
+            "add",
+            "--client",
+            "7",
+            "--permission",
+            "CODE_SEARCH",
+            "--project",
+            "CLIProject",
+            "--path",
+            "projectdna/security/**",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        app()
+
+    assert exc_info.value.code == 0
+    assert captured["action"] == "grant.create"
+    assert captured["payload"]["path_pattern"] == "projectdna/security/**"
 
 
 def test_cli_security_write_commands_fail_cleanly_when_service_unavailable(

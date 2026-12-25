@@ -4,9 +4,10 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 import typer
+from typer.core import TyperGroup
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -38,10 +39,40 @@ from projectdna.service.manager import (
     ensure_service_running,
 )
 
+
+class _ProjectDNATyperGroup(TyperGroup):
+    """Keep wildcard CLI arguments literal instead of glob-expanding argv.
+
+    Click's default Windows argument expansion runs glob() over sys.argv before
+    command parsing, which corrupts glob-valued options such as
+    ``dna grant add --path "src/**"``. ProjectDNA must receive the original
+    pattern text on every platform.
+    """
+
+    def main(
+        self,
+        args: Optional[Sequence[str]] = None,
+        prog_name: Optional[str] = None,
+        complete_var: Optional[str] = None,
+        standalone_mode: bool = True,
+        windows_expand_args: bool = False,
+        **extra: Any,
+    ) -> Any:
+        return super().main(
+            args=args,
+            prog_name=prog_name,
+            complete_var=complete_var,
+            standalone_mode=standalone_mode,
+            windows_expand_args=False,
+            **extra,
+        )
+
+
 app = typer.Typer(
     name="dna",
     help="ProjectDNA - Local-first Python project intelligence system",
     add_completion=False,
+    cls=_ProjectDNATyperGroup,
 )
 service_app = typer.Typer(name="service", help="Manage ProjectDNA background service.")
 client_app = typer.Typer(name="client", help="Manage CEA client identities.")
