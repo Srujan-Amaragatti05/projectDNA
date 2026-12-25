@@ -203,8 +203,9 @@ def create_mcp_server() -> MCPServer:
                         return {"error": f"Project '{project}' not found.", "code": "PROJECT_NOT_FOUND"}
                     project_id = proj.id
 
+                truncated = False
                 try:
-                    raw_results = IndexRepository.search_code(
+                    raw_results, truncated = IndexRepository.search_code_filtered(
                         conn, query.strip(), project_id=project_id, limit=bounded_limit
                     )
                 except sqlite3.OperationalError:
@@ -215,9 +216,9 @@ def create_mcp_server() -> MCPServer:
                         if term.replace('"', "")
                     )
                     if not safe_terms:
-                        return {"query": query, "count": 0, "results": []}
+                        return {"query": query, "count": 0, "results": [], "truncated": False}
                     try:
-                        raw_results = IndexRepository.search_code(
+                        raw_results, truncated = IndexRepository.search_code_filtered(
                             conn, safe_terms, project_id=project_id, limit=bounded_limit
                         )
                     except sqlite3.OperationalError as e:
@@ -263,6 +264,7 @@ def create_mcp_server() -> MCPServer:
                     "query": query,
                     "count": len(results),
                     "results": results,
+                    "truncated": truncated,
                 }
         except FileNotFoundError:
             return {
@@ -300,8 +302,9 @@ def create_mcp_server() -> MCPServer:
                         return {"error": f"Project '{project}' not found.", "code": "PROJECT_NOT_FOUND"}
                     project_id = proj.id
 
+                truncated = False
                 try:
-                    raw_symbols = IndexRepository.search_symbols(
+                    raw_symbols, truncated = IndexRepository.search_symbols_filtered(
                         conn, query.strip(), project_id=project_id, limit=bounded_limit
                     )
                 except sqlite3.OperationalError:
@@ -311,9 +314,9 @@ def create_mcp_server() -> MCPServer:
                         if term.replace('"', "")
                     )
                     if not safe_terms:
-                        return {"query": query, "count": 0, "symbols": []}
+                        return {"query": query, "count": 0, "symbols": [], "truncated": False}
                     try:
-                        raw_symbols = IndexRepository.search_symbols(
+                        raw_symbols, truncated = IndexRepository.search_symbols_filtered(
                             conn, safe_terms, project_id=project_id, limit=bounded_limit
                         )
                     except sqlite3.OperationalError as e:
@@ -362,6 +365,7 @@ def create_mcp_server() -> MCPServer:
                     "query": query,
                     "count": len(symbols),
                     "symbols": symbols,
+                    "truncated": truncated,
                 }
         except FileNotFoundError:
             return {

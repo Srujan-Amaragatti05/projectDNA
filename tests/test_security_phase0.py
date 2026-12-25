@@ -542,8 +542,76 @@ def test_write_service_state_cleans_temp_on_acl_failure(monkeypatch, tmp_path: P
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS ACL verification test")
 def test_windows_service_state_protected_ntfs_acl(monkeypatch, tmp_path: Path):
     """On Windows, service.json gets a protected DACL for current user + SYSTEM + Administrators."""
+    import ntsecuritycon
     import win32api
     import win32security
+
+    def _assert_protected_acl(path: Path) -> None:
+        sd = win32security.GetNamedSecurityInfo(
+            str(path),
+            win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION,
+        )
+        control, _ = sd.GetSecurityDescriptorControl()
+        assert bool(control & win32security.SE_DACL_PROTECTED), "DACL must block inherited ACEs"
+
+        dacl = sd.GetSecurityDescriptorDacl()
+        assert dacl is not None and dacl.GetAceCount() >= 1
+
+        tok = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(), win32security.TOKEN_QUERY
+        )
+        try:
+            user_sid = win32security.GetTokenInformation(tok, win32security.TokenUser)[0]
+        finally:
+            win32api.CloseHandle(tok)
+
+        user_sid_str = win32security.ConvertSidToStringSid(user_sid)
+        allowed_sids = {
+            user_sid_str,
+            win32security.ConvertSidToStringSid(
+                win32security.CreateWellKnownSid(win32security.WinLocalSystemSid)
+            ),
+            win32security.ConvertSidToStringSid(
+                win32security.CreateWellKnownSid(win32security.WinBuiltinAdministratorsSid)
+            ),
+        }
+        broad_sids = {
+            win32security.ConvertSidToStringSid(
+                win32security.CreateWellKnownSid(win32security.WinWorldSid)
+            ),
+            win32security.ConvertSidToStringSid(
+                win32security.CreateWellKnownSid(win32security.WinBuiltinUsersSid)
+            ),
+            win32security.ConvertSidToStringSid(
+                win32security.CreateWellKnownSid(win32security.WinAuthenticatedUserSid)
+            ),
+        }
+
+        actual_sids = []
+        for i in range(dacl.GetAceCount()):
+            ace = dacl.GetAce(i)
+            (ace_type, ace_flags), access_mask, ace_sid = ace
+            sid_str = win32security.ConvertSidToStringSid(ace_sid)
+            assert ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE, (
+                f"Unexpected ACE type {ace_type} for {sid_str}"
+            )
+            assert not (ace_flags & win32security.INHERITED_ACE), (
+                f"Inherited ACE present for {sid_str}: flags={ace_flags}"
+            )
+            assert access_mask == ntsecuritycon.FILE_ALL_ACCESS, (
+                f"Unexpected access mask {access_mask} for {sid_str}"
+            )
+            actual_sids.append(sid_str)
+
+        assert len(actual_sids) == len(set(actual_sids)), "Duplicate ACEs in DACL"
+        assert set(actual_sids) == allowed_sids, (
+            f"DACL SID set mismatch: {set(actual_sids)} != {allowed_sids}"
+        )
+        assert user_sid_str in actual_sids
+        assert not (set(actual_sids) & broad_sids), (
+            f"Broad principals present in DACL: {set(actual_sids) & broad_sids}"
+        )
 
     monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(tmp_path))
     state_path = tmp_path / "service.json"
@@ -551,47 +619,20 @@ def test_windows_service_state_protected_ntfs_acl(monkeypatch, tmp_path: Path):
     write_service_state(port=23456, token="acl-test-token", pid=os.getpid())
     assert state_path.exists()
     assert not (tmp_path / "service.json.tmp").exists()
-
-    # Verify protected DACL and allowed SID set.
-    sd = win32security.GetNamedSecurityInfo(
-        str(state_path),
-        win32security.SE_FILE_OBJECT,
-        win32security.DACL_SECURITY_INFORMATION,
-    )
-    control, _ = sd.GetSecurityDescriptorControl()
-    assert bool(control & win32security.SE_DACL_PROTECTED), "DACL must block inherited ACEs"
-
-    dacl = sd.GetSecurityDescriptorDacl()
-    assert dacl is not None and dacl.GetAceCount() >= 1
-
-    tok = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
-    try:
-        user_sid = win32security.GetTokenInformation(tok, win32security.TokenUser)[0]
-    finally:
-        win32api.CloseHandle(tok)
-
-    allowed_sids = {
-        win32security.ConvertSidToStringSid(user_sid),
-        win32security.ConvertSidToStringSid(
-            win32security.CreateWellKnownSid(win32security.WinLocalSystemSid)
-        ),
-        win32security.ConvertSidToStringSid(
-            win32security.CreateWellKnownSid(win32security.WinBuiltinAdministratorsSid)
-        ),
-    }
-
-    actual_sids = set()
-    for i in range(dacl.GetAceCount()):
-        ace = dacl.GetAce(i)
-        ace_sid = ace[2]
-        actual_sids.add(win32security.ConvertSidToStringSid(ace_sid))
-
-    assert actual_sids.issubset(allowed_sids), f"Unexpected SIDs in DACL: {actual_sids}"
-    assert win32security.ConvertSidToStringSid(user_sid) in actual_sids
+    _assert_protected_acl(state_path)
 
     # Ensure current user is NOT locked out: read, atomic replace, and delete must work.
     assert read_service_state()["port"] == 23456
+
+    # Atomic replacement must preserve the exact protected ACL, not inherit parent rights.
     write_service_state(port=23457, token="acl-test-token-2", pid=os.getpid())
+    assert not (tmp_path / "service.json.tmp").exists()
     assert read_service_state()["port"] == 23457
+    _assert_protected_acl(state_path)
+
+    write_service_state(port=23458, token="acl-test-token-3", pid=os.getpid())
+    assert read_service_state()["port"] == 23458
+    _assert_protected_acl(state_path)
+
     remove_service_state()
     assert not state_path.exists()

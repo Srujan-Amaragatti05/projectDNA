@@ -1,6 +1,6 @@
 """Localhost TCP IPC server and client for ProjectDNA."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 import secrets
@@ -9,14 +9,20 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 
 from projectdna.config import get_lock_path, get_service_state_path
 
 MAX_PAYLOAD_SIZE = 1024 * 1024  # 1 MB max payload
 MAX_IPC_WORKERS = 16
 DEFAULT_IPC_TIMEOUT = 10.0
+DEFAULT_REQUEST_TIMEOUT = 5.0
+DEFAULT_SHUTDOWN_TIMEOUT = 2.0
 ALLOWED_IPC_HOSTS = frozenset({"127.0.0.1"})
+
+# Serializes in-process non-blocking lock probes. Without this, two probes can
+# observe each other's brief probe lock and produce false "held" results.
+_WRITER_LOCK_PROBE_LOCK = threading.Lock()
 
 
 class ServiceUnavailableError(Exception):
@@ -70,53 +76,68 @@ def is_writer_lock_held(lock_path: Optional[Path] = None) -> bool:
 
     Never creates the lock file. Returns ``True`` if locked or if lock state
     cannot be determined (fail-safe against deleting active service state).
+    Lock ownership is established exclusively via the OS advisory lock; PID
+    metadata inside the file is never treated as proof of ownership.
+
+    Limitation (POSIX): if a held lock file is externally unlinked or replaced
+    by a different inode, probing the path can only inspect the new inode and
+    cannot observe the old open lock. ProjectDNA never unlinks ``writer.lock``
+    while a service is active, and on Windows an open locked file cannot be
+    replaced/deleted by normal means. Concurrent probes from separate processes
+    are not serialized with each other; a probe can transiently observe another
+    process's brief probe lock and conservatively report ``True``.
     """
     target = Path(lock_path) if lock_path is not None else get_lock_path()
     if not target.exists():
         return False
 
-    try:
-        fh = open(target, "r+b")
-    except PermissionError:
-        return True
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
+    with _WRITER_LOCK_PROBE_LOCK:
+        # Re-check under the probe lock in case the file disappeared meanwhile.
+        if not target.exists():
+            return False
 
-    acquired = False
-    try:
-        if sys.platform == "win32":
-            import msvcrt
+        try:
+            fh = open(target, "r+b")
+        except PermissionError:
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
 
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
+        acquired = False
+        try:
+            if sys.platform == "win32":
+                import msvcrt
 
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        acquired = True
-        return False
-    except (OSError, IOError):
-        return True
-    finally:
-        if acquired:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+            return False
+        except (OSError, IOError):
+            return True
+        finally:
+            if acquired:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except (OSError, IOError):
+                    pass
             try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                fh.close()
             except (OSError, IOError):
                 pass
-        try:
-            fh.close()
-        except (OSError, IOError):
-            pass
 
 
 def _restrict_file_permissions_windows(path: Path) -> None:
@@ -380,6 +401,8 @@ class IPCServer:
         host: str = "127.0.0.1",
         token: Optional[str] = None,
         max_workers: int = MAX_IPC_WORKERS,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
     ):
         if max_workers < 1:
             raise ValueError("max_workers must be at least 1.")
@@ -387,44 +410,189 @@ class IPCServer:
         self.token = token or secrets.token_hex(32)
         self.handler = handler
         self.max_workers = max_workers
+        self.request_timeout = max(0.001, float(request_timeout))
+        self.shutdown_timeout = max(0.0, float(shutdown_timeout))
 
         self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._server_sock.bind((self.host, 0))
         self._server_sock.listen(16)
-        self._server_sock.settimeout(1.0)  # Allows checking self._running periodically
+        self._server_sock.settimeout(0.2)  # Allows checking stop_event periodically
         self.port = self._server_sock.getsockname()[1]
 
+        self._state_lock = threading.RLock()
+        self._stop_condition = threading.Condition(self._state_lock)
+        self._stop_event = threading.Event()
+        self._started = False
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._worker_slots = threading.BoundedSemaphore(self.max_workers)
         self._executor: Optional[ThreadPoolExecutor] = None
+        self._active_sockets: Set[socket.socket] = set()
+        self._active_futures: Dict[Future, socket.socket] = {}
+        self._pending_workers = 0
+        self._active_worker_threads: Dict[int, str] = {}
+        self._server_socket_closed = False
+        self._shutdown_requested = False
+        self._shutdown_in_progress = False
+        self._shutdown_complete = False
+        self._shutdown_state = "initialized"
+        self._last_shutdown_report: Dict[str, Any] = {}
 
     def start(self) -> None:
         """Start the IPC server in a background thread."""
-        self._running = True
-        self._executor = ThreadPoolExecutor(
-            max_workers=self.max_workers,
-            thread_name_prefix="ProjectDNA-IPC-Worker",
-        )
-        self._thread = threading.Thread(target=self._serve, name="ProjectDNA-IPC-Server", daemon=True)
-        self._thread.start()
+        with self._state_lock:
+            if self._started:
+                raise RuntimeError("IPCServer has already been started.")
+            self._started = True
+            self._running = True
+            self._shutdown_requested = False
+            self._shutdown_complete = False
+            self._shutdown_state = "running"
+            self._executor = ThreadPoolExecutor(
+                max_workers=self.max_workers,
+                thread_name_prefix="ProjectDNA-IPC-Worker",
+            )
+            self._thread = threading.Thread(
+                target=self._serve, name="ProjectDNA-IPC-Server", daemon=True
+            )
+            self._thread.start()
 
-    def stop(self) -> None:
-        """Stop the IPC server, reject new work, and close listening socket."""
-        self._running = False
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-        if self._executor is not None:
-            self._executor.shutdown(wait=True, cancel_futures=True)
-            self._executor = None
+    @property
+    def cancel_event(self) -> threading.Event:
+        """Event set once shutdown begins; long-running handlers may poll it."""
+        return self._stop_event
+
+    @property
+    def active_worker_count(self) -> int:
+        with self._state_lock:
+            return self._pending_workers
+
+    @property
+    def shutdown_complete(self) -> bool:
+        with self._state_lock:
+            return self._shutdown_complete
+
+    @property
+    def shutdown_report(self) -> Dict[str, Any]:
+        with self._state_lock:
+            return self._build_shutdown_report_locked()
+
+    def _build_shutdown_report_locked(self) -> Dict[str, Any]:
+        return {
+            "state": self._shutdown_state,
+            "complete": self._shutdown_complete,
+            "pending_workers": self._pending_workers,
+            "active_worker_threads": sorted(self._active_worker_threads.values()),
+            "listening_socket_closed": self._server_socket_closed,
+            "executor_shutdown": self._executor is None,
+            "shutting_down": self._shutdown_in_progress,
+        }
+
+    @staticmethod
+    def _close_socket(sock: socket.socket) -> None:
         try:
-            self._server_sock.close()
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
         except OSError:
             pass
 
+    def stop(self, timeout: Optional[float] = None) -> bool:
+        """
+        Stop the IPC server with bounded waiting.
+
+        Returns True only when the listening socket and executor are fully
+        stopped and no worker is still active. Concurrent callers share the
+        same shutdown operation and are serialized via the state condition.
+        """
+        if timeout is None:
+            timeout = self.shutdown_timeout
+        deadline = time.monotonic() + max(0.0, float(timeout))
+
+        with self._stop_condition:
+            if self._shutdown_complete:
+                return True
+            if self._shutdown_in_progress:
+                while self._shutdown_in_progress and not self._shutdown_complete:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._stop_condition.wait(remaining)
+                return self._shutdown_complete
+
+            self._shutdown_in_progress = True
+            self._shutdown_requested = True
+            self._running = False
+            self._stop_event.set()
+            self._shutdown_state = "stopping"
+            thread = self._thread
+            server_sock = self._server_sock
+            executor = self._executor
+
+        # Close the listening socket BEFORE joining the server thread so accept()
+        # cannot keep accepting new clients while shutdown is waiting.
+        try:
+            server_sock.close()
+        except OSError:
+            pass
+        with self._state_lock:
+            self._server_socket_closed = True
+
+        if thread is not None and thread.is_alive():
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+
+        with self._state_lock:
+            sockets = list(self._active_sockets)
+        for sock in sockets:
+            self._close_socket(sock)
+
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+
+        with self._stop_condition:
+            while self._pending_workers > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._stop_condition.wait(remaining)
+            thread_alive = thread is not None and thread.is_alive()
+            complete = self._pending_workers == 0 and not thread_alive
+
+        if complete and executor is not None:
+            # All workers are done; joining the now-empty executor is bounded.
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            except Exception:
+                pass
+
+        with self._stop_condition:
+            if complete:
+                self._shutdown_complete = True
+                self._shutdown_state = "stopped"
+                self._executor = None
+                self._thread = None
+            else:
+                # Do not discard the executor reference while a worker may still
+                # be executing. A later stop() call can finalize once it exits.
+                self._shutdown_state = "stopped_with_active_workers"
+            self._last_shutdown_report = self._build_shutdown_report_locked()
+            self._shutdown_in_progress = False
+            self._stop_condition.notify_all()
+
+        return complete
+
     def _serve(self) -> None:
-        while self._running:
+        while not self._stop_event.is_set():
+            with self._state_lock:
+                if not self._running:
+                    break
             try:
                 client_sock, _ = self._server_sock.accept()
             except socket.timeout:
@@ -432,26 +600,55 @@ class IPCServer:
             except OSError:
                 break
 
+            if self._stop_event.is_set():
+                self._close_socket(client_sock)
+                break
+
             if not self._worker_slots.acquire(blocking=False):
                 self._reject_busy(client_sock)
                 continue
 
-            if self._executor is None:
-                self._worker_slots.release()
-                try:
-                    client_sock.close()
-                except OSError:
-                    pass
-                break
+            with self._state_lock:
+                if self._stop_event.is_set() or not self._running or self._executor is None:
+                    self._worker_slots.release()
+                    self._close_socket(client_sock)
+                    break
+                self._active_sockets.add(client_sock)
+                self._pending_workers += 1
+                executor = self._executor
 
             try:
-                self._executor.submit(self._handle_client_slot, client_sock)
+                future = executor.submit(self._handle_client_slot, client_sock)
             except RuntimeError:
+                with self._state_lock:
+                    self._pending_workers = max(0, self._pending_workers - 1)
+                    self._active_sockets.discard(client_sock)
+                    try:
+                        self._worker_slots.release()
+                    except ValueError:
+                        pass
+                self._close_socket(client_sock)
+                continue
+
+            with self._state_lock:
+                self._active_futures[future] = client_sock
+            future.add_done_callback(self._on_worker_done)
+
+    def _on_worker_done(self, future: Future) -> None:
+        with self._stop_condition:
+            sock = self._active_futures.pop(future, None)
+            cancelled = future.cancelled()
+            if cancelled and sock is not None:
+                self._active_sockets.discard(sock)
+            self._pending_workers = max(0, self._pending_workers - 1)
+            try:
                 self._worker_slots.release()
-                try:
-                    client_sock.close()
-                except OSError:
-                    pass
+            except ValueError:
+                pass
+            self._stop_condition.notify_all()
+
+        if cancelled and sock is not None:
+            self._close_socket(sock)
 
     def _reject_busy(self, client_sock: socket.socket) -> None:
         try:
@@ -471,23 +668,50 @@ class IPCServer:
         except OSError:
             pass
         finally:
-            try:
-                client_sock.close()
-            except OSError:
-                pass
+            self._close_socket(client_sock)
+
+    @staticmethod
+    def _send_response(client_sock: socket.socket, resp: Dict[str, Any]) -> None:
+        try:
+            client_sock.settimeout(1.0)
+            client_sock.sendall(json.dumps(resp).encode("utf-8") + b"\n")
+        except OSError:
+            pass
 
     def _handle_client_slot(self, client_sock: socket.socket) -> None:
+        thread_id = threading.get_ident()
+        with self._state_lock:
+            self._active_worker_threads[thread_id] = threading.current_thread().name
         try:
-            self._handle_client(client_sock)
+            if not self._stop_event.is_set():
+                self._handle_client(client_sock)
         finally:
-            self._worker_slots.release()
+            with self._state_lock:
+                self._active_worker_threads.pop(thread_id, None)
+                self._active_sockets.discard(client_sock)
+            self._close_socket(client_sock)
 
     def _handle_client(self, client_sock: socket.socket) -> None:
-        client_sock.settimeout(5.0)
         try:
             raw_data = bytearray()
+            deadline = time.monotonic() + self.request_timeout
             while True:
-                chunk = client_sock.recv(4096)
+                if self._stop_event.is_set():
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._send_response(
+                        client_sock,
+                        {"status": "error", "message": "Request timed out", "code": "REQUEST_TIMEOUT"},
+                    )
+                    return
+                try:
+                    client_sock.settimeout(min(0.1, remaining))
+                    chunk = client_sock.recv(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
                 if not chunk:
                     break
                 raw_data.extend(chunk)
@@ -498,35 +722,48 @@ class IPCServer:
                 return
 
             if len(raw_data) > MAX_PAYLOAD_SIZE:
-                resp = {"status": "error", "message": "Payload exceeds maximum limit", "code": "PAYLOAD_TOO_LARGE"}
-                client_sock.sendall(json.dumps(resp).encode("utf-8") + b"\n")
+                self._send_response(
+                    client_sock,
+                    {"status": "error", "message": "Payload exceeds maximum limit", "code": "PAYLOAD_TOO_LARGE"},
+                )
                 return
 
             line = raw_data.split(b"\n")[0].decode("utf-8", errors="replace")
             try:
                 req = json.loads(line)
             except json.JSONDecodeError:
-                resp = {"status": "error", "message": "Malformed JSON request", "code": "BAD_REQUEST"}
-                client_sock.sendall(json.dumps(resp).encode("utf-8") + b"\n")
+                self._send_response(
+                    client_sock,
+                    {"status": "error", "message": "Malformed JSON request", "code": "BAD_REQUEST"},
+                )
                 return
 
             if not isinstance(req, dict):
-                resp = {"status": "error", "message": "Request must be a JSON object", "code": "BAD_REQUEST"}
-                client_sock.sendall(json.dumps(resp).encode("utf-8") + b"\n")
+                self._send_response(
+                    client_sock,
+                    {"status": "error", "message": "Request must be a JSON object", "code": "BAD_REQUEST"},
+                )
                 return
 
             # Validate authentication token using constant-time comparison
             req_token = req.get("token", "")
             if not isinstance(req_token, str) or not secrets.compare_digest(req_token, self.token):
-                resp = {"status": "error", "message": "Authentication failed", "code": "AUTH_FAILED"}
-                client_sock.sendall(json.dumps(resp).encode("utf-8") + b"\n")
+                self._send_response(
+                    client_sock,
+                    {"status": "error", "message": "Authentication failed", "code": "AUTH_FAILED"},
+                )
                 return
 
             action = req.get("action")
             payload = req.get("payload", {})
             if not isinstance(action, str) or not isinstance(payload, dict):
-                resp = {"status": "error", "message": "Invalid request schema", "code": "BAD_SCHEMA"}
-                client_sock.sendall(json.dumps(resp).encode("utf-8") + b"\n")
+                self._send_response(
+                    client_sock,
+                    {"status": "error", "message": "Invalid request schema", "code": "BAD_SCHEMA"},
+                )
+                return
+
+            if self._stop_event.is_set():
                 return
 
             # Dispatch action; never leak raw internal exceptions or filesystem paths.
@@ -538,11 +775,6 @@ class IPCServer:
             except Exception:
                 resp = {"status": "error", "message": "Internal service error", "code": "HANDLER_ERROR"}
 
-            client_sock.sendall(json.dumps(resp).encode("utf-8") + b"\n")
+            self._send_response(client_sock, resp)
         except Exception:
             pass
-        finally:
-            try:
-                client_sock.close()
-            except OSError:
-                pass

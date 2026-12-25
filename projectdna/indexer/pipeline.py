@@ -1,8 +1,9 @@
 """Transactional indexing pipeline coordinating scanner, parser, and database."""
 
 import sqlite3
+import threading
 from pathlib import Path
-from typing import Dict, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 from projectdna.db.repository import IndexRepository, ProjectRepository, normalize_path
 from projectdna.indexer.exclusions import is_indexable_python_file, resolve_within_root
@@ -23,50 +24,94 @@ class IndexingPipeline:
         resolved_root = normalize_root_path(root_path)
         return resolve_within_root(path, resolved_root)
 
+    @staticmethod
+    def _is_cancelled(cancel_event: Optional[threading.Event]) -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
     @classmethod
     def index_project(
         cls,
         conn: sqlite3.Connection,
         project_id: int,
         root_path: Union[str, Path],
-    ) -> Dict[str, int]:
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, object]:
         """
         Perform a full reconciliation index of a registered project.
         Detects added, modified, deleted files, parses AST, and commits atomically.
+
+        When ``cancel_event`` is set, stops between files and reports the partial
+        run as ``cancelled`` without advancing ``last_scanned_at``.
         """
         root = normalize_root_path(root_path)
+        if cls._is_cancelled(cancel_event):
+            return {
+                "added": 0,
+                "modified": 0,
+                "deleted": 0,
+                "unchanged": 0,
+                "cancelled": True,
+            }
+
         known_files = IndexRepository.get_files_by_project(conn, project_id)
         changes = DirectoryScanner.compute_changes(root, known_files)
+        cancelled = False
+        added_count = 0
+        modified_count = 0
+        deleted_count = 0
 
         # 1. Process deletions
         for rel_path in changes.deleted:
-            IndexRepository.delete_file_by_rel_path(conn, project_id, rel_path)
+            if cls._is_cancelled(cancel_event):
+                cancelled = True
+                break
+            if IndexRepository.delete_file_by_rel_path(conn, project_id, rel_path):
+                deleted_count += 1
 
-        # 2. Process additions and modifications
-        for rel_path in changes.added + changes.modified:
+        def _index_rel_path(rel_path: str) -> bool:
             file_abs = root / rel_path
             try:
                 resolved_abs, validated_rel = cls.validate_path_in_root(file_abs, root)
             except (ValueError, OSError, RuntimeError):
-                continue
+                return False
             if (
                 not resolved_abs.exists()
                 or not resolved_abs.is_file()
                 or not is_indexable_python_file(file_abs, root_path=root)
                 or not is_indexable_python_file(resolved_abs, root_path=root)
             ):
-                continue
+                return False
             parsed = parse_python_file(resolved_abs, rel_path=validated_rel, root_path=root)
             IndexRepository.upsert_indexed_file(conn, project_id, parsed)
+            return True
 
-        # 3. Update project last_scanned_at
-        ProjectRepository.update_project_scanned_at(conn, project_id)
+        # 2. Process additions and modifications, checking cancellation between files
+        if not cancelled:
+            for rel_path in changes.added:
+                if cls._is_cancelled(cancel_event):
+                    cancelled = True
+                    break
+                if _index_rel_path(rel_path):
+                    added_count += 1
+
+        if not cancelled:
+            for rel_path in changes.modified:
+                if cls._is_cancelled(cancel_event):
+                    cancelled = True
+                    break
+                if _index_rel_path(rel_path):
+                    modified_count += 1
+
+        # 3. Update project last_scanned_at only after a complete scan
+        if not cancelled:
+            ProjectRepository.update_project_scanned_at(conn, project_id)
 
         return {
-            "added": len(changes.added),
-            "modified": len(changes.modified),
-            "deleted": len(changes.deleted),
+            "added": added_count,
+            "modified": modified_count,
+            "deleted": deleted_count,
             "unchanged": len(changes.unchanged),
+            "cancelled": cancelled,
         }
 
     @classmethod
@@ -76,11 +121,14 @@ class IndexingPipeline:
         project_id: int,
         root_path: Union[str, Path],
         file_path: Union[str, Path],
+        cancel_event: Optional[threading.Event] = None,
     ) -> bool:
         """
         Index or delete an individual file event (e.g. from watcher).
         Validates boundaries and exclusion policies.
         """
+        if cls._is_cancelled(cancel_event):
+            return False
         root = normalize_root_path(root_path)
         try:
             abs_p, rel_p = cls.validate_path_in_root(file_path, root)

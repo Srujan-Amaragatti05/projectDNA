@@ -1,6 +1,7 @@
 """Exclusion and sensitive file filtering policy for ProjectDNA."""
 
 import fnmatch
+import os
 from pathlib import Path
 from typing import Set, Tuple, Union
 
@@ -74,6 +75,27 @@ def is_directory_excluded(dir_name: str) -> bool:
     return False
 
 
+def _is_windows_drive_relative(path: str) -> bool:
+    """
+    Return True for Windows drive-relative paths such as ``C:foo.py``.
+
+    Such paths carry a drive but no root separator, so ``Path.is_absolute()``
+    is False and resolving them against a project root would silently discard
+    the drive and treat them as ordinary relative names.
+    """
+    return (
+        len(path) >= 2
+        and path[0].isalpha()
+        and path[1] == ":"
+        and (len(path) == 2 or path[2] not in ("/", "\\"))
+    )
+
+
+def _canonical_path_key(path: Path) -> str:
+    """Return a platform-appropriate comparison key for an already-resolved path."""
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
 def resolve_within_root(
     path: Union[str, Path],
     root_path: Union[str, Path],
@@ -82,8 +104,9 @@ def resolve_within_root(
     Resolve ``path`` and verify it remains strictly within ``root_path``.
 
     Relative paths are interpreted relative to ``root_path``. Raises
-    ``ValueError`` on empty inputs, null bytes, resolution failures, or
-    any escape outside ``root_path`` (including symlinks/junctions).
+    ``ValueError`` on empty inputs, null bytes, Windows drive-relative paths,
+    resolution failures, or any escape outside ``root_path`` (including
+    symlinks/junctions).
     """
     if root_path is None or path is None:
         raise ValueError("Path and project root must not be None.")
@@ -94,6 +117,8 @@ def resolve_within_root(
         raise ValueError("Path and project root must not be empty.")
     if "\0" in raw_root or "\0" in raw_path:
         raise ValueError("Null bytes are not permitted in paths.")
+    if _is_windows_drive_relative(raw_root) or _is_windows_drive_relative(raw_path):
+        raise ValueError("Windows drive-relative paths are not permitted.")
 
     try:
         resolved_root = Path(raw_root).resolve()
@@ -211,9 +236,15 @@ def is_indexed_entry_allowed(
     """
     Verify an indexed database entry may be returned by search/context APIs.
 
+    The stored ``rel_path`` and ``abs_path`` must both resolve within the same
+    project root and must refer to the same canonical file (compared using
+    platform-appropriate case normalization). This prevents a stale or forged
+    row from pairing a permitted relative path with a different file's path.
+
     Always evaluates global exclusions and root containment even if the project
-    root directory is missing or deleted on disk. Any resolution or policy
-    check error fails closed and returns ``False``.
+    root directory is missing or deleted on disk. Deleted-on-disk files remain
+    valid entries so callers can report freshness status. Any resolution or
+    policy check error fails closed and returns ``False``.
     """
     if not abs_path or not rel_path or not root_path:
         return False
@@ -224,6 +255,13 @@ def is_indexed_entry_allowed(
     if not raw_abs or not raw_rel or not raw_root:
         return False
     if "\0" in raw_abs or "\0" in raw_rel or "\0" in raw_root:
+        return False
+
+    if _is_windows_drive_relative(raw_abs) or _is_windows_drive_relative(raw_rel):
+        return False
+
+    abs_obj = Path(raw_abs)
+    if not abs_obj.is_absolute():
         return False
 
     norm_rel = raw_rel.replace("\\", "/")
@@ -240,6 +278,14 @@ def is_indexed_entry_allowed(
         return False
 
     try:
+        resolved_root = Path(raw_root).resolve()
+        resolved_rel_abs, _ = resolve_within_root(norm_rel, resolved_root)
+        resolved_abs, _ = resolve_within_root(raw_abs, resolved_root)
+        if _canonical_path_key(resolved_rel_abs) != _canonical_path_key(resolved_abs):
+            return False
+
+        # Evaluate exclusions against both stored spellings (and their resolved
+        # targets inside is_path_excluded) so symlink aliases cannot bypass rules.
         if not is_indexable_python_file(norm_rel, root_path=raw_root):
             return False
         if not is_indexable_python_file(raw_abs, root_path=raw_root):

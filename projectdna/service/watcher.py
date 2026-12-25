@@ -35,6 +35,9 @@ class DebouncedChangeHandler(FileSystemEventHandler):
         self.debounce_delay = debounce_delay
 
         self._lock = threading.Lock()
+        self._active_condition = threading.Condition()
+        self._active_count = 0
+        self._cancelled = False
         self._timers: Dict[str, threading.Timer] = {}
 
     def _should_handle(self, path_str: str) -> bool:
@@ -49,12 +52,16 @@ class DebouncedChangeHandler(FileSystemEventHandler):
             return False
 
     def _enqueue_change(self, file_path_str: str) -> None:
+        if self._cancelled:
+            return
         if not self._should_handle(file_path_str):
             return
 
         norm_path = Path(file_path_str).resolve()
 
         with self._lock:
+            if self._cancelled:
+                return
             key = norm_path.as_posix()
             if key in self._timers:
                 self._timers[key].cancel()
@@ -71,10 +78,18 @@ class DebouncedChangeHandler(FileSystemEventHandler):
         with self._lock:
             self._timers.pop(file_path.as_posix(), None)
 
+        with self._active_condition:
+            if self._cancelled:
+                return
+            self._active_count += 1
         try:
             self.change_callback(self.project_id, self.root_path, file_path)
         except Exception:
             pass
+        finally:
+            with self._active_condition:
+                self._active_count -= 1
+                self._active_condition.notify_all()
 
     def on_created(self, event: FileSystemEvent) -> None:
         if not event.is_directory:
@@ -94,11 +109,34 @@ class DebouncedChangeHandler(FileSystemEventHandler):
             if hasattr(event, "dest_path"):
                 self._enqueue_change(event.dest_path)
 
-    def cancel_all(self) -> None:
+    def cancel_all(self, wait: bool = False, timeout: float = 2.0) -> bool:
+        """
+        Cancel pending debounce timers. When ``wait`` is True, wait (bounded)
+        for already-running callbacks to complete and report whether they did.
+        """
         with self._lock:
-            for timer in self._timers.values():
-                timer.cancel()
+            self._cancelled = True
+            timers = list(self._timers.values())
             self._timers.clear()
+        for timer in timers:
+            timer.cancel()
+
+        if not wait:
+            return True
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._active_condition:
+            while self._active_count > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._active_condition.wait(remaining)
+            return True
+
+    @property
+    def active_callback_count(self) -> int:
+        with self._active_condition:
+            return self._active_count
 
 
 class ProjectWatcherManager:
@@ -118,20 +156,29 @@ class ProjectWatcherManager:
                 self._observer.daemon = True
                 self._observer.start()
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 2.0) -> bool:
+        """Stop observer and debounce timers; return False if a callback remains active."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        handlers_stopped = True
         with self._lock:
-            for handler in self._handlers.values():
-                handler.cancel_all()
+            handlers = list(self._handlers.values())
             self._handlers.clear()
 
             if self._observer:
                 try:
                     self._observer.stop()
-                    self._observer.join(timeout=2.0)
+                    remaining = max(0.0, deadline - time.monotonic())
+                    self._observer.join(timeout=remaining)
                 except Exception:
                     pass
                 self._observer = None
                 self._watches.clear()
+
+        for handler in handlers:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not handler.cancel_all(wait=True, timeout=remaining):
+                handlers_stopped = False
+        return handlers_stopped
 
     def watch_project(self, project_id: int, root_path: str) -> bool:
         p = Path(root_path).resolve()
