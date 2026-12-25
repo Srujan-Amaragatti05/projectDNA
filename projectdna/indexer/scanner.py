@@ -6,7 +6,7 @@ from typing import Dict, List, Set, Union
 
 from projectdna.indexer.exclusions import (
     is_directory_excluded,
-    is_indexable_python_file,
+    is_indexable_source_file,
     is_path_excluded,
     resolve_within_root,
 )
@@ -48,7 +48,7 @@ class DirectoryScanner:
                 try:
                     # Reject symlinks/entries whose resolved target escapes the project root.
                     resolve_within_root(file_path, root)
-                    if not is_indexable_python_file(file_path, root_path=root):
+                    if not is_indexable_source_file(file_path, root_path=root):
                         continue
                     rel_p = file_path.relative_to(root).as_posix()
                 except (OSError, RuntimeError, ValueError):
@@ -64,7 +64,7 @@ class DirectoryScanner:
         known_files: Dict[str, FileRecord],
     ) -> ScanChangeSet:
         """
-        Compare current on-disk Python files with indexed database records.
+        Compare current on-disk supported source files with indexed database records.
         Returns a ScanChangeSet with added, modified, deleted, and unchanged lists.
         """
         current_disk_files = cls.scan_project_files(root_path)

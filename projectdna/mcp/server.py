@@ -24,7 +24,7 @@ from projectdna.db.repository import IndexRepository, ProjectRepository
 from projectdna.db.schema import SchemaVersionError
 from projectdna.indexer.exclusions import (
     is_indexed_entry_allowed,
-    is_indexable_python_file,
+    is_indexable_source_file,
     is_path_excluded,
     resolve_within_root,
 )
@@ -320,12 +320,12 @@ def create_mcp_server() -> MCPServer:
     """Create and configure the read-only ProjectDNA MCP server with tools."""
     server = MCPServer(
         "ProjectDNA",
-        description="Local-first Python project intelligence and read-only code retrieval",
+        description="Local-first multi-language project intelligence and read-only code retrieval",
     )
 
     @server.tool(
         description=(
-            "List all registered Python projects monitored by ProjectDNA, "
+            "List all registered source projects monitored by ProjectDNA, "
             "including project ID, name, canonical root path, status, and last scan time."
         )
     )
@@ -521,7 +521,7 @@ def create_mcp_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Search indexed Python source code across registered projects using full-text search (SQLite FTS5). "
+            "Search indexed source code across supported languages and registered projects using full-text search (SQLite FTS5). "
             "Returns matching excerpts with file location and source freshness verification."
         )
     )
@@ -693,7 +693,7 @@ def create_mcp_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Search indexed Python symbols (classes, functions, methods) and docstrings. "
+            "Search indexed symbols (classes, functions, methods, interfaces, structs, and types) and docstrings. "
             "Returns symbol definitions, line locations, parent containers, and docstrings."
         )
     )
@@ -861,7 +861,7 @@ def create_mcp_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Retrieve indexed source code, symbol definitions, and imports for a registered Python file. "
+            "Retrieve indexed source code, symbol definitions, and imports for a registered source file. "
             "Supports line-range slicing, security boundary enforcement, and source freshness checks."
         )
     )
@@ -965,9 +965,9 @@ def create_mcp_server() -> MCPServer:
                 # Exclusion policy guard (both lexical path and resolved target)
                 if (
                     is_path_excluded(project_root / clean_rel, root_path=project_root)
-                    or not is_indexable_python_file(project_root / clean_rel, root_path=project_root)
+                    or not is_indexable_source_file(project_root / clean_rel, root_path=project_root)
                     or is_path_excluded(candidate_path, root_path=project_root)
-                    or not is_indexable_python_file(candidate_path, root_path=project_root)
+                    or not is_indexable_source_file(candidate_path, root_path=project_root)
                 ):
                     return {
                         "error": f"Access denied: '{clean_rel}' matches exclusion or non-indexable file rules.",
@@ -1121,7 +1121,7 @@ def create_mcp_server() -> MCPServer:
     @server.tool(
         description=(
             "Return internal/external dependencies and reverse dependents for an indexed "
-            "Python file, with project/path policy enforcement, redaction, and freshness checks."
+            "source file, with project/path policy enforcement, redaction, and freshness checks."
         )
     )
     def get_file_dependencies(project: str, rel_path: str) -> Dict[str, Any]:
@@ -1218,9 +1218,9 @@ def create_mcp_server() -> MCPServer:
 
                 if (
                     is_path_excluded(project_root / clean_rel, root_path=project_root)
-                    or not is_indexable_python_file(project_root / clean_rel, root_path=project_root)
+                    or not is_indexable_source_file(project_root / clean_rel, root_path=project_root)
                     or is_path_excluded(candidate_path, root_path=project_root)
-                    or not is_indexable_python_file(candidate_path, root_path=project_root)
+                    or not is_indexable_source_file(candidate_path, root_path=project_root)
                 ):
                     return {
                         "error": f"Access denied: '{clean_rel}' matches exclusion or non-indexable file rules.",
@@ -1430,7 +1430,7 @@ def create_mcp_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Return outbound and inbound call sites for a Python symbol, with bounded results, "
+            "Return outbound and inbound call sites for a source symbol, with bounded results, "
             "project/path policy enforcement, redaction, and freshness verification."
         )
     )

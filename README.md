@@ -1,9 +1,11 @@
 # ProjectDNA
 
-ProjectDNA is a local-first Python project intelligence system. It indexes
-Python source (`*.py`, `*.pyw`) into SQLite with FTS5 full-text search and
-symbol records, then exposes read-only search and file-context tools to the
-`dna` CLI and a Model Context Protocol (MCP) server.
+ProjectDNA is a local-first multi-language project intelligence system. It
+indexes Python (`*.py`, `*.pyw`), JavaScript/TypeScript (`*.js`, `*.jsx`,
+`*.mjs`, `*.cjs`, `*.ts`, `*.tsx`), and Go (`*.go`) source into SQLite with FTS5
+full-text search and symbol records, then exposes read-only search, dependency,
+call-graph, and file-context tools to the `dna` CLI and a Model Context
+Protocol (MCP) server.
 
 ProjectDNA is **not** a hosted service. Project data, indexes, client grants,
 and audit history stay in a local data directory controlled by the current OS
@@ -72,15 +74,53 @@ dna grant add --client 1 --permission FILE_CONTEXT --project MyProject --path "s
 dna audit
 ```
 
-Useful read-only graph commands:
+Useful read-only graph commands (the same commands work for Python, JS/TS, and
+Go files/symbols):
 
 ```powershell
 # Internal/external dependencies and reverse dependents for one file
 dna deps MyProject src/app.py
+dna deps MyProject src/app.ts
+dna deps MyProject cmd/main.go
 
 # Outbound and inbound call sites for a symbol (optional project/limit)
 dna calls calculate_total --project MyProject --limit 20
+dna calls runApp --project MyProject --limit 20
+dna calls Server.Start --project MyProject --limit 20
 ```
+
+## Supported languages and extraction
+
+The indexer dispatches by file extension through a parser registry; all
+languages produce the same `ParsedFile`/symbol/import/call records and share the
+same SHA-256 freshness model. The schema remains compatible with version 3.
+
+- **Python** (`*.py`, `*.pyw`): stdlib `ast` extraction. Existing behavior for
+  functions, classes, methods, imports, simple/member calls, docstrings, and
+  `SyntaxError` handling is unchanged.
+- **JavaScript / TypeScript** (`*.js`, `*.jsx`, `*.mjs`, `*.cjs`, `*.ts`,
+  `*.tsx`): stdlib lexical extraction for function declarations (including
+  `async`), variable/exported arrow functions and function expressions
+  (`const`/`let`/`var`, `exports.x =`, `module.exports.x =`), classes and
+  methods (including TypeScript return annotations), TypeScript interfaces and
+  type aliases, ES `import ... from` / side-effect imports / re-exports,
+  CommonJS `require(...)` (alias, destructuring, and side-effect forms), and
+  simple/member/optional-chain calls.
+- **Go** (`*.go`): stdlib lexical extraction for `func` declarations, receiver
+  methods (`func (r *T) Name(...)`), `struct`/`interface`/alias type
+  declarations (single and grouped), single and grouped imports (including
+  aliases, dot imports, and blank imports), and simple/selector calls.
+
+JS/TS and Go extraction first masks comments and string/template/regex/raw
+literal contents while preserving character positions and newlines, so
+commented-out or string-embedded code does not create symbols, imports, or call
+sites and reported line numbers remain accurate. JS/TS relative imports resolve
+between common source extensions and directory `index.*` files; bare package
+specifiers are reported as external. Go imports resolve using the `go.mod`
+module path (or project-relative import paths when no `go.mod` exists) to a
+representative indexed non-test file in the target package directory. Build and
+vendor directories (including `node_modules`, `dist`, `build`, `.next`, and
+`vendor`) are excluded.
 
 Useful management commands:
 
@@ -267,11 +307,29 @@ dna dashboard --port 8765 --no-browser
   disallowed index entries. If the requested limit is not filled before the
   ceiling, results are returned with `truncated: true`; matching entries beyond
   the ceiling are not returned. Work is deliberately bounded.
-- **Static dependency/call extraction**: imports are resolved lexically from
-  project-relative module paths (including relative imports), without executing
-  Python or resolving aliases/re-exports/dynamic imports. Calls are extracted
-  from direct `name(...)` and dotted `obj.method(...)` AST forms; dynamically
-  constructed calls and calls through arbitrary expressions are not recorded.
+- **Static dependency/call extraction (Python)**: imports are resolved lexically
+  from project-relative module paths (including relative imports), without
+  executing Python or resolving aliases/re-exports/dynamic imports. Calls are
+  extracted from direct `name(...)` and dotted `obj.method(...)` AST forms;
+  dynamically constructed calls and calls through arbitrary expressions are not
+  recorded.
+- **Lexical JS/TS and Go extraction is not a full parser**: JS/TS and Go use
+  conservative stdlib regex extraction over masked source, not tree-sitter or a
+  compiler front end. This intentionally avoids native/npm dependencies at the
+  cost of edge cases: template-literal `${...}` expressions are masked rather
+  than scanned; JSX/TSX text containing quotes or complex nested expressions can
+  confuse lexical masking; regex-vs-division detection is heuristic; TypeScript
+  path aliases, decorators with call syntax, re-export/alias resolution, and
+  class-field arrow property assignments are not modeled; JS/TS docstrings are
+  not extracted. For Go, declarations are recognized at line starts, generic
+  type parameters are not resolved, build tags are ignored, calls inside
+  function literals are attributed to the enclosing declared function, and
+  docstrings are not extracted. JS/TS bare package imports are always external;
+  Go package imports map to one representative file, so dependencies are
+  package-level rather than per-symbol. Comments and literals are masked before
+  extraction, but unusual syntax can still produce false positives/negatives.
+  Use the extracted graph as a local navigation aid rather than a complete
+  type-aware analysis.
 - **Windows symlink test skips without privilege**: filesystem boundary tests
   that create real symlinks are skipped on Windows when the process lacks
   symlink privilege (for example, without Developer Mode or admin rights).
