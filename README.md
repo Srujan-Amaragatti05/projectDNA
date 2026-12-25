@@ -18,16 +18,17 @@ ProjectDNA follows a strict single-writer architecture:
   indexing and filesystem watching, client/grant/revocation mutations, and
   audit writes.
 - **CLI and MCP readers**: read commands (`dna list`, `dna status`,
-  `dna search`, `dna client list`, `dna grant list`, `dna audit`) and every MCP
-  tool open a strict SQLite `mode=ro` connection. They never migrate or write
-  the database. Mutating commands go through daemon IPC.
+  `dna search`, `dna deps`, `dna calls`, `dna client list`, `dna grant list`,
+  `dna audit`) and every MCP tool open a strict SQLite `mode=ro` connection.
+  They never migrate or write the database. Mutating commands go through
+  daemon IPC.
 - **Daemon IPC**: a loopback-only (`127.0.0.1`) authenticated TCP service. Its
   random IPC token and port are stored in `service.json`, which is restricted
   to the current user (NTFS DACL on Windows; `0600` on POSIX). `writer.lock` is
   an OS advisory lock that prevents two writers on the same data directory.
 - **SQLite storage**: `dna.db` runs in WAL mode (`dna.db-wal`, `dna.db-shm`
   alongside it) with foreign keys and busy timeouts enabled. The schema version
-  is stored in SQLite's `PRAGMA user_version` (currently version 2); migrations
+  is stored in SQLite's `PRAGMA user_version` (currently version 3); migrations
   are transactional and newer/unknown schema versions fail closed.
 
 Default data directory:
@@ -69,6 +70,16 @@ dna grant add --client 1 --permission FILE_CONTEXT --project MyProject --path "s
 
 # Inspect recent authorization decisions
 dna audit
+```
+
+Useful read-only graph commands:
+
+```powershell
+# Internal/external dependencies and reverse dependents for one file
+dna deps MyProject src/app.py
+
+# Outbound and inbound call sites for a symbol (optional project/limit)
+dna calls calculate_total --project MyProject --limit 20
 ```
 
 Useful management commands:
@@ -127,7 +138,7 @@ your shell `PATH`/virtual environment.
 ### MCP tool permissions
 
 Every tool is authenticated and authorized by the CEA policy engine. There are
-five permissions, matching the five tools:
+five permissions shared by the read-only tools:
 
 | MCP tool | Required permission | Purpose |
 | --- | --- | --- |
@@ -136,6 +147,8 @@ five permissions, matching the five tools:
 | `search_code` | `CODE_SEARCH` | Full-text source search with snippets |
 | `search_symbols` | `SYMBOL_SEARCH` | Symbol search with docstrings |
 | `get_file_context` | `FILE_CONTEXT` | Indexed source, symbols, and imports for one file |
+| `get_file_dependencies` | `FILE_CONTEXT` | Internal/external dependencies and reverse dependents for one file |
+| `get_symbol_call_graph` | `SYMBOL_SEARCH` | Outbound/inbound call sites for a symbol |
 
 All MCP access is read-only. MCP audit events are written by the daemon via the
 `audit.record` IPC action. If the daemon or audit write is unavailable, an
@@ -147,8 +160,8 @@ response without project/path details.
 
 CEA is ProjectDNA's local authorization, redaction, and audit layer.
 
-- **Default deny**: a client with no matching grant is denied on all five
-  tools. Grants must match the permission and all configured constraints:
+- **Default deny**: a client with no matching grant is denied on all
+  MCP tools. Grants must match the permission and all configured constraints:
   project, relative path glob, exact destination, expiry, and valid redaction
   policy. Denials report stable reasons such as `no_matching_grant`,
   `project_not_permitted`, `path_restriction_violation`,
@@ -222,6 +235,11 @@ CEA is ProjectDNA's local authorization, redaction, and audit layer.
   disallowed index entries. If the requested limit is not filled before the
   ceiling, results are returned with `truncated: true`; matching entries beyond
   the ceiling are not returned. Work is deliberately bounded.
+- **Static dependency/call extraction**: imports are resolved lexically from
+  project-relative module paths (including relative imports), without executing
+  Python or resolving aliases/re-exports/dynamic imports. Calls are extracted
+  from direct `name(...)` and dotted `obj.method(...)` AST forms; dynamically
+  constructed calls and calls through arbitrary expressions are not recorded.
 - **Windows symlink test skips without privilege**: filesystem boundary tests
   that create real symlinks are skipped on Windows when the process lacks
   symlink privilege (for example, without Developer Mode or admin rights).

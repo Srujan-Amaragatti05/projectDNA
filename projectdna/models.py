@@ -52,6 +52,16 @@ class ImportRecord:
 
 
 @dataclass
+class CallRecord:
+    id: Optional[int]
+    file_id: int
+    caller_symbol: Optional[str]
+    callee_name: str
+    line: int
+    col: int
+
+
+@dataclass
 class ParsedFile:
     rel_path: str
     abs_path: str
@@ -61,6 +71,7 @@ class ParsedFile:
     content: str
     symbols: List[SymbolRecord] = field(default_factory=list)
     imports: List[ImportRecord] = field(default_factory=list)
+    calls: List[CallRecord] = field(default_factory=list)
     has_syntax_error: bool = False
     error_message: Optional[str] = None
 

@@ -41,6 +41,7 @@ def test_fresh_database_initialization_sets_current_schema_version(tmp_path: Pat
             "files",
             "symbols",
             "imports",
+            "calls",
             "clients",
             "grants",
             "audit_logs",
@@ -129,7 +130,7 @@ def test_legacy_unversioned_database_upgrade_preserves_data_and_fts(tmp_path: Pa
         ro_conn.close()
 
 
-def test_v1_database_upgrade_to_v2_preserves_data_and_fts(tmp_path: Path):
+def test_v1_database_upgrade_to_current_preserves_data_and_fts(tmp_path: Path):
     db_file = tmp_path / "version_1.db"
     proj_root = tmp_path / "v1_project"
     proj_root.mkdir()
@@ -167,15 +168,15 @@ def test_v1_database_upgrade_to_v2_preserves_data_and_fts(tmp_path: Path):
 
         init_schema(conn)
 
-        assert CURRENT_SCHEMA_VERSION == 2
-        assert get_schema_version(conn) == 2
+        assert CURRENT_SCHEMA_VERSION == 3
+        assert get_schema_version(conn) == 3
         tables = {
             row[0]
             for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
-        assert {"clients", "grants", "audit_logs"} <= tables
+        assert {"calls", "clients", "grants", "audit_logs"} <= tables
 
         projects = ProjectRepository.list_projects(conn)
         assert [p.name for p in projects] == ["V1Project"]
@@ -190,7 +191,7 @@ def test_v1_database_upgrade_to_v2_preserves_data_and_fts(tmp_path: Path):
 
     ro_conn = get_ro_connection(db_file)
     try:
-        assert get_schema_version(ro_conn) == 2
+        assert get_schema_version(ro_conn) == 3
         assert ProjectRepository.list_projects(ro_conn)[0].name == "V1Project"
     finally:
         ro_conn.close()
@@ -276,6 +277,7 @@ def test_failed_v2_migration_rolls_back_and_preserves_v1_data(tmp_path: Path, mo
             c.execute("CREATE TABLE partial_v2 (id INTEGER PRIMARY KEY);")
             raise RuntimeError("simulated v2 migration failure")
 
+        monkeypatch.setattr(schema, "CURRENT_SCHEMA_VERSION", 2)
         monkeypatch.setattr(
             schema,
             "MIGRATIONS",
