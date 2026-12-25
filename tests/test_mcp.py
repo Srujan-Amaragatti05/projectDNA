@@ -15,11 +15,15 @@ from projectdna.db.schema import init_schema
 from projectdna.indexer.parser import compute_file_sha256
 from projectdna.indexer.pipeline import IndexingPipeline
 from projectdna.mcp.server import create_mcp_server
+from projectdna.security import Permission, create_client, create_grant
+from projectdna.service.daemon import ProjectDNAService
+
+MCP_TEST_TOKEN = "mcp-authorized-test-token"
 
 
 @pytest.fixture
 def test_env(tmp_path: Path, monkeypatch):
-    """Set up an isolated data directory and a sample registered project."""
+    """Set up an isolated data directory, authorized client, and running service."""
     data_dir = tmp_path / "mcp_data"
     monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(data_dir))
 
@@ -65,15 +69,26 @@ def format_result(val: int) -> str:
 
     proj = ProjectRepository.create_project(conn, "SampleProject", proj_dir.as_posix())
     IndexingPipeline.index_project(conn, proj.id, proj_dir)
+    client = create_client(conn, "mcp-test-client", token=MCP_TEST_TOKEN)
+    for permission in Permission:
+        create_grant(conn, client_id=client.client_id, permission=permission)
     conn.close()
 
-    return {
-        "data_dir": data_dir,
-        "proj_dir": proj_dir,
-        "proj_id": proj.id,
-        "app_py": app_py,
-        "helper_py": helper_py,
-    }
+    monkeypatch.setenv("PROJECTDNA_CLIENT_TOKEN", MCP_TEST_TOKEN)
+    service = ProjectDNAService(data_dir=data_dir)
+    service.start(reconcile_on_start=False)
+    try:
+        yield {
+            "data_dir": data_dir,
+            "proj_dir": proj_dir,
+            "proj_id": proj.id,
+            "app_py": app_py,
+            "helper_py": helper_py,
+            "client_id": client.client_id,
+            "token": MCP_TEST_TOKEN,
+        }
+    finally:
+        service.stop()
 
 
 def _extract_dict_from_result(result) -> dict:
@@ -120,17 +135,20 @@ async def test_mcp_list_projects(test_env):
 
 @pytest.mark.anyio
 async def test_mcp_list_projects_no_database(monkeypatch, tmp_path: Path):
-    """list_projects returns clean empty status when database does not exist."""
+    """Default-deny: missing database cannot authenticate and never exposes project data."""
     empty_dir = tmp_path / "empty_store"
     monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(empty_dir))
+    monkeypatch.delenv("PROJECTDNA_CLIENT_TOKEN", raising=False)
 
     server = create_mcp_server()
     raw = await server.call_tool("list_projects", {})
     data = _extract_dict_from_result(raw)
+    assert data["code"] == "AUTH_FAILED"
 
-    assert data["count"] == 0
-    assert data["projects"] == []
-    assert "No ProjectDNA database found" in data["message"]
+    monkeypatch.setenv("PROJECTDNA_CLIENT_TOKEN", "unregistered-token")
+    raw_with_token = await server.call_tool("list_projects", {})
+    data_with_token = _extract_dict_from_result(raw_with_token)
+    assert data_with_token["code"] == "DATABASE_NOT_FOUND"
 
 
 @pytest.mark.anyio
@@ -370,16 +388,23 @@ async def test_mcp_security_path_traversal_and_exclusions(test_env):
     assert res6.get("code") == "FILE_NOT_INDEXED"
 
 
-def test_mcp_strictly_read_only(test_env):
+def test_mcp_strictly_read_only(monkeypatch, tmp_path: Path):
     """MCP connection is strict read-only; write attempts fail at SQLite engine level."""
     from projectdna.mcp.server import get_ro_db
 
-    # Verify writer.lock does not exist
-    lock_file = test_env["data_dir"] / "writer.lock"
+    data_dir = tmp_path / "ro_data"
+    monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(data_dir))
+    db_path = data_dir / "dna.db"
+    conn = get_rw_connection(db_path)
+    init_schema(conn)
+    conn.close()
+
+    # Verify writer.lock does not exist without a running service.
+    lock_file = data_dir / "writer.lock"
     assert not lock_file.exists()
 
-    with get_ro_db() as conn:
-        cur = conn.cursor()
+    with get_ro_db() as ro_conn:
+        cur = ro_conn.cursor()
         with pytest.raises(sqlite3.OperationalError) as exc_info:
             cur.execute("INSERT INTO projects (name, root_path) VALUES ('Bad', 'bad')")
         assert "readonly database" in str(exc_info.value).lower()

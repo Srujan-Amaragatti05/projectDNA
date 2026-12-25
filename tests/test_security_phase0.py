@@ -27,6 +27,7 @@ from projectdna.indexer.pipeline import IndexingPipeline
 from projectdna.indexer.scanner import DirectoryScanner
 from projectdna.mcp.server import create_mcp_server
 from projectdna.models import ScanChangeSet
+from projectdna.security import Permission, create_client, create_grant
 from projectdna.service.daemon import ProjectDNAService
 from projectdna.service.ipc import (
     IPCAuthenticationError,
@@ -286,20 +287,33 @@ async def test_missing_root_still_enforces_exclusions_in_mcp_and_cli(monkeypatch
     proj_dir.rmdir()
     assert not proj_dir.exists()
 
-    server = create_mcp_server()
+    token = "phase0-mcp-authorized-token"
+    conn = get_rw_connection(data_dir / "dna.db")
+    client = create_client(conn, "phase0-mcp-client", token=token)
+    for permission in (Permission.CODE_SEARCH, Permission.SYMBOL_SEARCH):
+        create_grant(conn, client_id=client.client_id, permission=permission)
+    conn.close()
+    monkeypatch.setenv("PROJECTDNA_CLIENT_TOKEN", token)
 
-    code_res = _extract_mcp_dict(await server.call_tool("search_code", {"query": "shared_marker"}))
-    code_paths = [r["rel_path"] for r in code_res["results"]]
-    assert "clean.py" in code_paths
-    assert ".env" not in code_paths
-    assert "outside_alias.py" not in code_paths
-    assert code_res["results"][0]["freshness"] == "deleted_on_disk"
+    service = ProjectDNAService(data_dir=data_dir)
+    service.start(reconcile_on_start=False)
+    try:
+        server = create_mcp_server()
 
-    sym_res = _extract_mcp_dict(await server.call_tool("search_symbols", {"query": "shared_marker"}))
-    sym_names = [s["name"] for s in sym_res["symbols"]]
-    assert "clean_func" in sym_names
-    assert "env_secret_sym" not in sym_names
-    assert "outside_secret_sym" not in sym_names
+        code_res = _extract_mcp_dict(await server.call_tool("search_code", {"query": "shared_marker"}))
+        code_paths = [r["rel_path"] for r in code_res["results"]]
+        assert "clean.py" in code_paths
+        assert ".env" not in code_paths
+        assert "outside_alias.py" not in code_paths
+        assert code_res["results"][0]["freshness"] == "deleted_on_disk"
+
+        sym_res = _extract_mcp_dict(await server.call_tool("search_symbols", {"query": "shared_marker"}))
+        sym_names = [s["name"] for s in sym_res["symbols"]]
+        assert "clean_func" in sym_names
+        assert "env_secret_sym" not in sym_names
+        assert "outside_secret_sym" not in sym_names
+    finally:
+        service.stop()
 
     # CLI search must apply the exact same exclusion and containment policy.
     runner = CliRunner()
@@ -319,6 +333,24 @@ async def test_mcp_list_projects_does_not_delete_service_state(monkeypatch, tmp_
     monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(data_dir))
     data_dir.mkdir(parents=True, exist_ok=True)
 
+    # Initialize an authenticated client so list_projects reaches the probe.
+    conn = get_rw_connection(data_dir / "dna.db")
+    init_schema(conn)
+    token = "phase0-service-state-token"
+    client = create_client(conn, "phase0-service-state-client", token=token)
+    create_grant(
+        conn, client_id=client.client_id, permission=Permission.PROJECT_DISCOVERY
+    )
+    conn.close()
+    monkeypatch.setenv("PROJECTDNA_CLIENT_TOKEN", token)
+
+    # The audit IPC is stubbed as recorded; the service probe itself still
+    # targets a silent socket and must leave service.json untouched.
+    monkeypatch.setattr(
+        "projectdna.mcp.server.send_ipc_request",
+        lambda action, payload=None, **kwargs: {"audit_id": 1, "recorded": True},
+    )
+
     # Bind an accepting socket that never replies so probe times out.
     silent = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     silent.bind(("127.0.0.1", 0))
@@ -332,6 +364,7 @@ async def test_mcp_list_projects_does_not_delete_service_state(monkeypatch, tmp_
 
         server = create_mcp_server()
         res = _extract_mcp_dict(await server.call_tool("list_projects", {}))
+        assert res["count"] == 0
         assert res["service_running"] is False
         assert state_path.exists()
     finally:

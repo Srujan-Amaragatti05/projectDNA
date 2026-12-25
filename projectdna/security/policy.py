@@ -1,4 +1,4 @@
-"""Default-deny CEA policy evaluation with mandatory audit logging."""
+"""Default-deny CEA policy evaluation with audit logging."""
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -144,8 +144,8 @@ def _select_denial_reason(failures: List[str]) -> str:
         "grant_revoked",
         "grant_expired",
         "invalid_redaction_policy",
-        "project_not_permitted",
         "path_restriction_violation",
+        "project_not_permitted",
         "destination_not_permitted",
     )
     for reason in priority:
@@ -177,19 +177,46 @@ def _finish_decision(
     rel_path: Optional[str],
     destination: Optional[str],
     redacted_count: int,
+    persist_audit: bool = True,
 ) -> AuthorizationDecision:
-    record_audit_log(
-        conn,
-        client_id=client.id if client is not None else None,
-        action=action,
-        allowed=decision.allowed,
-        reason=decision.reason,
-        project_id=project_id,
-        target_path=rel_path,
-        redacted_count=redacted_count,
-        destination=destination,
-    )
+    if persist_audit:
+        record_audit_log(
+            conn,
+            client_id=client.id if client is not None else None,
+            action=action,
+            allowed=decision.allowed,
+            reason=decision.reason,
+            project_id=project_id,
+            target_path=rel_path,
+            redacted_count=redacted_count,
+            destination=destination,
+        )
     return decision
+
+
+def _grant_failure_reason(
+    grant: GrantRecord,
+    *,
+    project_id: Optional[int],
+    rel_path: Optional[str],
+    destination: Optional[str],
+    enforce_path: bool = True,
+) -> Optional[str]:
+    if grant.revoked_at is not None:
+        return "grant_revoked"
+    if _is_expired(grant.expires_at):
+        return "grant_expired"
+    if not _project_matches(grant.project_id, project_id):
+        return "project_not_permitted"
+    if enforce_path and not _path_matches(grant.path_pattern, rel_path):
+        return "path_restriction_violation"
+    if not _destination_matches(grant.destination, destination):
+        return "destination_not_permitted"
+    try:
+        RedactionPolicy(grant.redaction_policy)
+    except ValueError:
+        return "invalid_redaction_policy"
+    return None
 
 
 def _evaluate_grants(
@@ -201,36 +228,60 @@ def _evaluate_grants(
 ) -> AuthorizationDecision:
     failures: List[str] = []
     for grant in grants:
-        if grant.revoked_at is not None:
-            failures.append("grant_revoked")
-            continue
-        if _is_expired(grant.expires_at):
-            failures.append("grant_expired")
-            continue
-        if not _project_matches(grant.project_id, project_id):
-            failures.append("project_not_permitted")
-            continue
-        if not _path_matches(grant.path_pattern, rel_path):
-            failures.append("path_restriction_violation")
-            continue
-        if not _destination_matches(grant.destination, destination):
-            failures.append("destination_not_permitted")
-            continue
-        try:
-            redaction_policy = RedactionPolicy(grant.redaction_policy)
-        except ValueError:
-            failures.append("invalid_redaction_policy")
+        failure = _grant_failure_reason(
+            grant,
+            project_id=project_id,
+            rel_path=rel_path,
+            destination=destination,
+        )
+        if failure is not None:
+            failures.append(failure)
             continue
         return AuthorizationDecision(
             allowed=True,
             reason="allowed",
-            redaction_policy=redaction_policy.value,
+            redaction_policy=RedactionPolicy(grant.redaction_policy).value,
             grant_id=grant.id,
         )
 
     if not grants:
         return _deny("no_matching_grant")
     return _deny(_select_denial_reason(failures))
+
+
+def has_eligible_grant(
+    conn: sqlite3.Connection,
+    *,
+    permission: Union[Permission, str],
+    client_id: int,
+    project_id: Optional[int] = None,
+    destination: Optional[str] = None,
+) -> bool:
+    """
+    Return True when the client has an active, non-expired grant that can apply
+    to ``project_id``/``destination`` for at least one path.
+
+    ``path_pattern`` is intentionally ignored so read-only callers can decide
+    whether to fetch candidate resources before enforcing path restrictions per
+    resource with ``evaluate_policy()``. This helper never writes audit rows.
+    """
+    try:
+        parsed_permission = parse_permission(permission)
+    except (TypeError, ValueError):
+        return False
+
+    grants = list_grants_for_client_permission(conn, client_id, parsed_permission)
+    for grant in grants:
+        failure = _grant_failure_reason(
+            grant,
+            project_id=project_id,
+            rel_path=None,
+            destination=destination,
+            enforce_path=False,
+        )
+        if failure is None:
+            return True
+    return False
 
 
 def evaluate_policy(
@@ -243,13 +294,18 @@ def evaluate_policy(
     rel_path: Optional[str] = None,
     destination: Optional[str] = None,
     redacted_count: int = 0,
+    persist_audit: bool = True,
 ) -> AuthorizationDecision:
     """
     Evaluate one CEA permission request under default-deny rules.
 
-    The decision is always persisted to audit_logs, including denials. A token
+    By default the decision is persisted to audit_logs, including denials. A token
     is preferred for production callers; client_id may be used by trusted local
     code. Never pass plaintext tokens into audit fields.
+
+    Read-only callers (for example the MCP server) can pass ``persist_audit=False``
+    to evaluate against a read-only connection, then persist the decision through
+    the background service's ``audit.record`` IPC action.
     """
     action = _raw_permission_value(permission)
     client: Optional[ClientIdentity] = None
@@ -295,6 +351,7 @@ def evaluate_policy(
             rel_path=rel_path,
             destination=destination,
             redacted_count=redacted_count,
+            persist_audit=persist_audit,
         )
 
     grants = list_grants_for_client_permission(
@@ -315,4 +372,5 @@ def evaluate_policy(
         rel_path=rel_path,
         destination=destination,
         redacted_count=redacted_count,
+        persist_audit=persist_audit,
     )
