@@ -3,6 +3,8 @@
 from projectdna.service.daemon import ProjectDNAService
 from projectdna.service.ipc import (
     IPCServer,
+    IPCClientError,
+    IPCRemoteError,
     send_ipc_request,
     read_service_state,
     ServiceUnavailableError,
@@ -18,6 +20,8 @@ from projectdna.service.manager import (
 __all__ = [
     "ProjectDNAService",
     "IPCServer",
+    "IPCClientError",
+    "IPCRemoteError",
     "send_ipc_request",
     "read_service_state",
     "ServiceUnavailableError",
