@@ -307,6 +307,99 @@ def test_ipc_security_actions_return_structured_errors(running_service, tmp_path
     _assert_no_dangling_transaction(service)
 
 
+def test_ipc_audit_record_persists_sanitized_events(running_service):
+    service, _ = running_service
+    client = send_ipc_request("client.create", {"name": "audit-recorder"})
+
+    recorded = send_ipc_request(
+        "audit.record",
+        {
+            "client_id": client["client_id"],
+            "action": "CODE_SEARCH",
+            "allowed": True,
+            "reason": "allowed",
+            "project_id": 7,
+            "target_path": "token=ghp_abcdefghijklmnopqrstuvwxyz123456",
+            "redacted_count": 2,
+            "destination": "local",
+        },
+    )
+    assert recorded["recorded"] is True
+    assert recorded["audit_id"] > 0
+    _assert_no_dangling_transaction(service)
+
+    anonymous = send_ipc_request(
+        "audit.record",
+        {
+            "action": "PROJECT_DISCOVERY",
+            "allowed": False,
+            "reason": "missing_client",
+            "redacted_count": 0,
+        },
+    )
+    assert anonymous["recorded"] is True
+
+    listed = send_ipc_request("audit.list", {"client_id": client["client_id"]})
+    assert len(listed["audit_logs"]) == 1
+    entry = listed["audit_logs"][0]
+    assert entry["action"] == "CODE_SEARCH"
+    assert entry["decision"] == "allow"
+    assert entry["project_id"] == 7
+    assert entry["redacted_count"] == 2
+    assert entry["destination"] == "local"
+    assert "[REDACTED:github_token]" in entry["target_path"]
+    assert "ghp_abcdefghijklmnopqrstuvwxyz123456" not in repr(listed)
+    assert client["token"] not in repr(listed)
+
+    all_logs = send_ipc_request("audit.list")
+    anonymous_entries = [
+        item
+        for item in all_logs["audit_logs"]
+        if item["action"] == "PROJECT_DISCOVERY"
+    ]
+    assert len(anonymous_entries) == 1
+    assert anonymous_entries[0]["client_id"] is None
+    assert anonymous_entries[0]["decision"] == "deny"
+    assert anonymous_entries[0]["reason"] == "missing_client"
+
+
+def test_ipc_audit_record_validates_payloads(running_service):
+    service, _ = running_service
+
+    def expect_code(payload, code):
+        with pytest.raises(IPCRemoteError) as exc_info:
+            send_ipc_request("audit.record", payload)
+        assert exc_info.value.code == code
+        assert "Traceback" not in str(exc_info.value)
+
+    expect_code({"allowed": True, "reason": "allowed"}, "BAD_REQUEST")
+    expect_code({"action": "NOPE", "allowed": True, "reason": "allowed"}, "BAD_REQUEST")
+    expect_code({"action": "CODE_SEARCH", "allowed": "yes", "reason": "allowed"}, "BAD_REQUEST")
+    expect_code({"action": "CODE_SEARCH", "allowed": True}, "BAD_REQUEST")
+    expect_code(
+        {"action": "CODE_SEARCH", "allowed": True, "reason": "allowed", "redacted_count": -1},
+        "BAD_REQUEST",
+    )
+    expect_code(
+        {"action": "CODE_SEARCH", "allowed": True, "reason": "allowed", "redacted_count": True},
+        "BAD_REQUEST",
+    )
+    expect_code(
+        {
+            "client_id": 999_999,
+            "action": "CODE_SEARCH",
+            "allowed": True,
+            "reason": "allowed",
+        },
+        "CLIENT_NOT_FOUND",
+    )
+    expect_code(
+        {"action": "CODE_SEARCH", "allowed": True, "reason": "allowed", "client_id": "1"},
+        "BAD_REQUEST",
+    )
+    _assert_no_dangling_transaction(service)
+
+
 def test_ipc_audit_list_filters_bounds_and_sanitizes(running_service):
     service, _ = running_service
     client_a = send_ipc_request("client.create", {"name": "audit-a"})

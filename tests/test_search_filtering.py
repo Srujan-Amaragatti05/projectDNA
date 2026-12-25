@@ -1,6 +1,7 @@
 """Finding E tests: deterministic, bounded, exclusion-aware search filtering."""
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,32 @@ from projectdna.db.schema import init_schema
 from projectdna.indexer.exclusions import is_indexed_entry_allowed
 from projectdna.mcp.server import create_mcp_server
 from projectdna.models import ParsedFile, SymbolRecord
+from projectdna.security import Permission, create_client, create_grant
+from projectdna.service.daemon import ProjectDNAService
 
 runner = CliRunner()
+MCP_SEARCH_TEST_TOKEN = "mcp-search-filtering-token"
+
+
+@contextmanager
+def _authorized_mcp_service(data_dir: Path, monkeypatch):
+    """Authorize a test client for search permissions and start the audit service."""
+    conn = get_rw_connection(data_dir / "dna.db")
+    client = create_client(conn, "mcp-search-filtering-client", token=MCP_SEARCH_TEST_TOKEN)
+    create_grant(
+        conn, client_id=client.client_id, permission=Permission.CODE_SEARCH
+    )
+    create_grant(
+        conn, client_id=client.client_id, permission=Permission.SYMBOL_SEARCH
+    )
+    conn.close()
+    monkeypatch.setenv("PROJECTDNA_CLIENT_TOKEN", MCP_SEARCH_TEST_TOKEN)
+    service = ProjectDNAService(data_dir=data_dir)
+    service.start(reconcile_on_start=False)
+    try:
+        yield service
+    finally:
+        service.stop()
 
 
 def _parsed_file(root: Path, rel_path: str, symbol_name: str) -> ParsedFile:
@@ -304,60 +329,63 @@ def test_search_scan_ceiling_boundary_fills_result_within_ceiling(
 
 @pytest.mark.anyio
 async def test_mcp_search_code_skips_excluded_prefix(tmp_path: Path, monkeypatch):
-    conn, proj, root, _ = _seed_corpus(
+    conn, proj, root, data_dir = _seed_corpus(
         tmp_path, monkeypatch, excluded_count=25, valid_count=2
     )
     conn.close()
 
-    server = create_mcp_server()
-    raw = await server.call_tool("search_code", {"query": "sharedmarker", "limit": 5})
-    data = _extract_mcp_dict(raw)
-    assert data["count"] == 2
-    assert data["truncated"] is False
-    rel_paths = [r["rel_path"] for r in data["results"]]
-    assert rel_paths == ["pkg/valid_0000.py", "pkg/valid_0001.py"]
-    assert all(not rel.startswith(".git/") for rel in rel_paths)
+    with _authorized_mcp_service(data_dir, monkeypatch):
+        server = create_mcp_server()
+        raw = await server.call_tool("search_code", {"query": "sharedmarker", "limit": 5})
+        data = _extract_mcp_dict(raw)
+        assert data["count"] == 2
+        assert data["truncated"] is False
+        rel_paths = [r["rel_path"] for r in data["results"]]
+        assert rel_paths == ["pkg/valid_0000.py", "pkg/valid_0001.py"]
+        assert all(not rel.startswith(".git/") for rel in rel_paths)
 
 
 @pytest.mark.anyio
 async def test_mcp_search_symbols_skips_excluded_prefix(tmp_path: Path, monkeypatch):
-    conn, proj, root, _ = _seed_corpus(
+    conn, proj, root, data_dir = _seed_corpus(
         tmp_path, monkeypatch, excluded_count=10, valid_count=3
     )
     conn.close()
 
-    server = create_mcp_server()
-    raw = await server.call_tool("search_symbols", {"query": "sharedsymbol", "limit": 5})
-    data = _extract_mcp_dict(raw)
-    assert data["count"] == 3
-    assert data["truncated"] is False
-    names = [s["name"] for s in data["symbols"]]
-    assert names == [
-        "sharedsymbol_valid_0000",
-        "sharedsymbol_valid_0001",
-        "sharedsymbol_valid_0002",
-    ]
+    with _authorized_mcp_service(data_dir, monkeypatch):
+        server = create_mcp_server()
+        raw = await server.call_tool("search_symbols", {"query": "sharedsymbol", "limit": 5})
+        data = _extract_mcp_dict(raw)
+        assert data["count"] == 3
+        assert data["truncated"] is False
+        names = [s["name"] for s in data["symbols"]]
+        assert names == [
+            "sharedsymbol_valid_0000",
+            "sharedsymbol_valid_0001",
+            "sharedsymbol_valid_0002",
+        ]
 
 
 @pytest.mark.anyio
 async def test_mcp_search_reports_truncation_at_scan_ceiling(tmp_path: Path, monkeypatch):
-    conn, proj, root, _ = _seed_ceiling_corpus(
+    conn, proj, root, data_dir = _seed_ceiling_corpus(
         tmp_path, monkeypatch, excluded_count=MAX_FILTER_SCAN_ROWS, valid_count=1
     )
     conn.close()
 
-    server = create_mcp_server()
-    raw_code = await server.call_tool("search_code", {"query": "sharedmarker", "limit": 5})
-    code_data = _extract_mcp_dict(raw_code)
-    assert code_data["count"] == 0
-    assert code_data["results"] == []
-    assert code_data["truncated"] is True
+    with _authorized_mcp_service(data_dir, monkeypatch):
+        server = create_mcp_server()
+        raw_code = await server.call_tool("search_code", {"query": "sharedmarker", "limit": 5})
+        code_data = _extract_mcp_dict(raw_code)
+        assert code_data["count"] == 0
+        assert code_data["results"] == []
+        assert code_data["truncated"] is True
 
-    raw_sym = await server.call_tool("search_symbols", {"query": "sharedsymbol", "limit": 5})
-    sym_data = _extract_mcp_dict(raw_sym)
-    assert sym_data["count"] == 0
-    assert sym_data["symbols"] == []
-    assert sym_data["truncated"] is True
+        raw_sym = await server.call_tool("search_symbols", {"query": "sharedsymbol", "limit": 5})
+        sym_data = _extract_mcp_dict(raw_sym)
+        assert sym_data["count"] == 0
+        assert sym_data["symbols"] == []
+        assert sym_data["truncated"] is True
 
 
 def test_cli_search_skips_excluded_prefix(tmp_path: Path, monkeypatch):

@@ -1,16 +1,26 @@
-"""Read-only Model Context Protocol (MCP) server for ProjectDNA."""
+"""Read-only Model Context Protocol (MCP) server for ProjectDNA.
+
+CEA default-deny enforcement:
+- Every tool call requires a registered client token supplied through the
+  ``PROJECTDNA_CLIENT_TOKEN`` environment variable (the cleanest convention for
+  stdio MCP servers because credentials stay out of LLM tool arguments/logs).
+- Authorization is evaluated with the Phase 2 policy engine against a strict
+  read-only SQLite connection.
+- Every decision is persisted through the background service ``audit.record``
+  IPC action. MCP never opens a writable SQLite connection; if audit logging is
+  unavailable the tool call fails closed.
+"""
 
 import os
 import sqlite3
-import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from mcp.server.mcpserver import MCPServer
 
 from projectdna.db.connection import get_ro_connection
-from projectdna.db.repository import IndexRepository, ProjectRepository, normalize_path
+from projectdna.db.repository import IndexRepository, ProjectRepository
 from projectdna.db.schema import SchemaVersionError
 from projectdna.indexer.exclusions import (
     is_indexed_entry_allowed,
@@ -20,10 +30,22 @@ from projectdna.indexer.exclusions import (
 )
 from projectdna.indexer.parser import compute_file_sha256
 from projectdna.models import ProjectRecord
+from projectdna.security import (
+    AuthorizationDecision,
+    ClientIdentity,
+    Permission,
+    apply_redaction,
+    evaluate_policy,
+    find_client_by_token,
+    has_eligible_grant,
+)
+from projectdna.service.ipc import send_ipc_request
 from projectdna.service.manager import is_service_running
 
 DEFAULT_SEARCH_LIMIT = 20
 MAX_SEARCH_LIMIT = 50
+CLIENT_TOKEN_ENV_VAR = "PROJECTDNA_CLIENT_TOKEN"
+AUDIT_IPC_TIMEOUT = 5.0
 
 
 @contextmanager
@@ -37,6 +59,232 @@ def get_ro_db() -> Generator[sqlite3.Connection, None, None]:
             conn.close()
         except Exception:
             pass
+
+
+def _get_client_token() -> Optional[str]:
+    """Read the presenting client token from the MCP server environment.
+
+    Sourcing the token from ``PROJECTDNA_CLIENT_TOKEN`` keeps it out of LLM tool
+    arguments, tool transcripts, validation errors, and responses. It is read
+    per call rather than cached so the server never needs to expose the secret.
+    Missing or whitespace-only values are treated as absent.
+    """
+    raw = os.environ.get(CLIENT_TOKEN_ENV_VAR)
+    if raw is None:
+        return None
+    token = raw.strip()
+    return token or None
+
+
+def _record_audit_event(
+    *,
+    client_id: Optional[int],
+    action: str,
+    allowed: bool,
+    reason: str,
+    project_id: Optional[int] = None,
+    target_path: Optional[str] = None,
+    redacted_count: int = 0,
+) -> bool:
+    """Persist one audit event via daemon IPC. Never includes the client token."""
+    payload: Dict[str, Any] = {
+        "client_id": client_id,
+        "action": action,
+        "allowed": allowed,
+        "reason": reason,
+        "project_id": project_id,
+        "target_path": target_path,
+        "redacted_count": redacted_count,
+    }
+    try:
+        send_ipc_request("audit.record", payload, timeout=AUDIT_IPC_TIMEOUT)
+        return True
+    except Exception:
+        return False
+
+
+def _authentication_error(
+    action: str,
+    reason: str,
+    *,
+    client_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Return a generic authentication failure after best-effort deny audit."""
+    _record_audit_event(
+        client_id=client_id,
+        action=action,
+        allowed=False,
+        reason=reason,
+    )
+    return {"error": "Authentication failed.", "code": "AUTH_FAILED"}
+
+
+def _access_denied(
+    action: str,
+    decision: AuthorizationDecision,
+    *,
+    client_id: int,
+    project_id: Optional[int] = None,
+    target_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return a generic authorization denial without resource details."""
+    _record_audit_event(
+        client_id=client_id,
+        action=action,
+        allowed=False,
+        reason=decision.reason,
+        project_id=project_id,
+        target_path=target_path,
+    )
+    return {"error": "Access denied.", "code": "ACCESS_DENIED"}
+
+
+def _audit_allowed_or_error(
+    *,
+    client_id: int,
+    action: str,
+    project_id: Optional[int] = None,
+    target_path: Optional[str] = None,
+    redacted_count: int = 0,
+) -> Optional[Dict[str, Any]]:
+    """Require a successful allow audit via IPC before releasing any data."""
+    if not _record_audit_event(
+        client_id=client_id,
+        action=action,
+        allowed=True,
+        reason="allowed",
+        project_id=project_id,
+        target_path=target_path,
+        redacted_count=redacted_count,
+    ):
+        return {
+            "error": "Security audit service unavailable; request denied.",
+            "code": "SERVICE_UNAVAILABLE",
+        }
+    return None
+
+
+def _authenticate_client(
+    conn: sqlite3.Connection, token: Optional[str]
+) -> Tuple[Optional[ClientIdentity], Optional[str]]:
+    """Resolve and validate an active client identity without writing to the DB."""
+    if token is None:
+        return None, "missing_client"
+    client = find_client_by_token(conn, token)
+    if client is None:
+        return None, "invalid_client_token"
+    if client.revoked_at is not None:
+        return client, "client_revoked"
+    if not client.enabled:
+        return client, "client_disabled"
+    return client, None
+
+
+def _evaluate_readonly(
+    conn: sqlite3.Connection,
+    token: str,
+    permission: Permission,
+    *,
+    project_id: Optional[int] = None,
+    rel_path: Optional[str] = None,
+) -> AuthorizationDecision:
+    """Run the Phase 2 policy engine without writing audit rows to the RO DB."""
+    return evaluate_policy(
+        conn,
+        permission=permission,
+        client_token=token,
+        project_id=project_id,
+        rel_path=rel_path,
+        persist_audit=False,
+    )
+
+
+def _search_scope_permitted(
+    conn: sqlite3.Connection,
+    token: str,
+    client: ClientIdentity,
+    permission: Permission,
+    project: Optional[ProjectRecord],
+) -> Tuple[bool, str]:
+    """Check whether the client has any eligible grant in scope for a search.
+
+    Path-restricted grants pass this project-level pre-check and are enforced
+    precisely per result against each result's ``rel_path``. Grant eligibility
+    is checked directly instead of inferring it from a denial-reason string so
+    a live grant still works alongside an unrelated revoked or expired grant.
+    """
+    if project is not None:
+        if has_eligible_grant(
+            conn,
+            permission=permission,
+            client_id=client.id,
+            project_id=project.id,
+        ):
+            return True, "allowed"
+        decision = _evaluate_readonly(
+            conn, token, permission, project_id=project.id
+        )
+        return False, decision.reason
+
+    for candidate in ProjectRepository.list_projects(conn):
+        if has_eligible_grant(
+            conn,
+            permission=permission,
+            client_id=client.id,
+            project_id=candidate.id,
+        ):
+            return True, "allowed"
+
+    if has_eligible_grant(
+        conn, permission=permission, client_id=client.id, project_id=None
+    ):
+        return True, "allowed"
+
+    decision = _evaluate_readonly(conn, token, permission, project_id=None)
+    return False, decision.reason
+
+
+def _resolve_project_for_client(
+    conn: sqlite3.Connection,
+    token: str,
+    client: ClientIdentity,
+    permission: Permission,
+    action: str,
+    project: str,
+) -> Tuple[Optional[ProjectRecord], Optional[Dict[str, Any]]]:
+    """Resolve a project without disclosing its existence to unauthorized callers.
+
+    Only clients holding unrestricted project-wide access for the requested
+    permission receive PROJECT_NOT_FOUND/AMBIGUOUS_PROJECT. Every other caller
+    gets the same generic ACCESS_DENIED response as an existing unauthorized
+    target so missing and forbidden projects are indistinguishable.
+    """
+    try:
+        proj = ProjectRepository.resolve_project(conn, project.strip())
+    except ValueError as e:
+        scope_decision = _evaluate_readonly(
+            conn, token, permission, project_id=None
+        )
+        if not scope_decision.allowed:
+            return None, _access_denied(
+                action, scope_decision, client_id=client.id
+            )
+        return None, {"error": str(e), "code": "AMBIGUOUS_PROJECT"}
+
+    if proj is None:
+        scope_decision = _evaluate_readonly(
+            conn, token, permission, project_id=None
+        )
+        if not scope_decision.allowed:
+            return None, _access_denied(
+                action, scope_decision, client_id=client.id
+            )
+        return None, {
+            "error": f"Project '{project}' not found.",
+            "code": "PROJECT_NOT_FOUND",
+        }
+
+    return proj, None
 
 
 def _verify_result_freshness(
@@ -82,11 +330,65 @@ def create_mcp_server() -> MCPServer:
         )
     )
     def list_projects() -> Dict[str, Any]:
+        action = Permission.PROJECT_DISCOVERY.value
+        token = _get_client_token()
+        if token is None:
+            return _authentication_error(action, "missing_client")
         try:
             with get_ro_db() as conn:
+                client, auth_reason = _authenticate_client(conn, token)
+                if auth_reason is not None or client is None:
+                    return _authentication_error(
+                        action,
+                        auth_reason or "invalid_client_token",
+                        client_id=client.id if client is not None else None,
+                    )
+
                 projects = ProjectRepository.list_projects(conn)
+                decisions = [
+                    (
+                        candidate,
+                        _evaluate_readonly(
+                            conn,
+                            token,
+                            Permission.PROJECT_DISCOVERY,
+                            project_id=candidate.id,
+                        ),
+                    )
+                    for candidate in projects
+                ]
+                permitted_projects = [
+                    candidate for candidate, decision in decisions if decision.allowed
+                ]
+
+                if not permitted_projects:
+                    if decisions:
+                        first_project, first_decision = decisions[0]
+                        return _access_denied(
+                            action,
+                            first_decision,
+                            client_id=client.id,
+                            project_id=first_project.id,
+                        )
+                    scope_decision = _evaluate_readonly(
+                        conn,
+                        token,
+                        Permission.PROJECT_DISCOVERY,
+                        project_id=None,
+                    )
+                    if not scope_decision.allowed:
+                        return _access_denied(
+                            action, scope_decision, client_id=client.id
+                        )
+
+                audit_error = _audit_allowed_or_error(
+                    client_id=client.id, action=action
+                )
+                if audit_error:
+                    return audit_error
+
                 return {
-                    "count": len(projects),
+                    "count": len(permitted_projects),
                     "service_running": is_service_running(cleanup_stale=False),
                     "projects": [
                         {
@@ -97,20 +399,18 @@ def create_mcp_server() -> MCPServer:
                             "last_scanned_at": str(p.last_scanned_at) if p.last_scanned_at else None,
                             "root_exists": Path(p.root_path).exists(),
                         }
-                        for p in projects
+                        for p in permitted_projects
                     ],
                 }
         except FileNotFoundError:
             return {
-                "count": 0,
-                "service_running": is_service_running(cleanup_stale=False),
-                "projects": [],
-                "message": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
+                "error": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
+                "code": "DATABASE_NOT_FOUND",
             }
         except SchemaVersionError as e:
             return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
-        except sqlite3.Error as e:
-            return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
+        except sqlite3.Error:
+            return {"error": "Database read error.", "code": "DATABASE_ERROR"}
 
     @server.tool(
         description=(
@@ -119,18 +419,48 @@ def create_mcp_server() -> MCPServer:
         )
     )
     def get_project_status(project: str) -> Dict[str, Any]:
-        if not project or not project.strip():
-            return {"error": "Project parameter must not be empty.", "code": "INVALID_ARGUMENT"}
-
+        action = Permission.PROJECT_STATUS.value
+        token = _get_client_token()
+        if token is None:
+            return _authentication_error(action, "missing_client")
         try:
             with get_ro_db() as conn:
-                try:
-                    proj = ProjectRepository.resolve_project(conn, project.strip())
-                except ValueError as e:
-                    return {"error": str(e), "code": "AMBIGUOUS_PROJECT"}
+                client, auth_reason = _authenticate_client(conn, token)
+                if auth_reason is not None or client is None:
+                    return _authentication_error(
+                        action,
+                        auth_reason or "invalid_client_token",
+                        client_id=client.id if client is not None else None,
+                    )
 
-                if not proj:
-                    return {"error": f"Project '{project}' not found.", "code": "PROJECT_NOT_FOUND"}
+                if not project or not project.strip():
+                    return {"error": "Project parameter must not be empty.", "code": "INVALID_ARGUMENT"}
+
+                proj, lookup_error = _resolve_project_for_client(
+                    conn,
+                    token,
+                    client,
+                    Permission.PROJECT_STATUS,
+                    action,
+                    project,
+                )
+                if lookup_error is not None:
+                    return lookup_error
+                assert proj is not None
+
+                decision = _evaluate_readonly(
+                    conn,
+                    token,
+                    Permission.PROJECT_STATUS,
+                    project_id=proj.id,
+                )
+                if not decision.allowed:
+                    return _access_denied(
+                        action,
+                        decision,
+                        client_id=client.id,
+                        project_id=proj.id,
+                    )
 
                 files_map = IndexRepository.get_files_by_project(conn, proj.id)
                 syntax_errors = [
@@ -158,7 +488,7 @@ def create_mcp_server() -> MCPServer:
                     # Root directory is missing on disk; all indexed files are pending deletion
                     pending_changes = len(files_map)
 
-                return {
+                response_data = {
                     "id": proj.id,
                     "name": proj.name,
                     "root_path": proj.root_path,
@@ -170,6 +500,15 @@ def create_mcp_server() -> MCPServer:
                     "pending_changes_count": pending_changes,
                     "syntax_errors": syntax_errors,
                 }
+
+                audit_error = _audit_allowed_or_error(
+                    client_id=client.id,
+                    action=action,
+                    project_id=proj.id,
+                )
+                if audit_error:
+                    return audit_error
+                return response_data
         except FileNotFoundError:
             return {
                 "error": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
@@ -177,8 +516,8 @@ def create_mcp_server() -> MCPServer:
             }
         except SchemaVersionError as e:
             return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
-        except sqlite3.Error as e:
-            return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
+        except sqlite3.Error:
+            return {"error": "Database read error.", "code": "DATABASE_ERROR"}
 
     @server.tool(
         description=(
@@ -191,23 +530,53 @@ def create_mcp_server() -> MCPServer:
         project: Optional[str] = None,
         limit: int = DEFAULT_SEARCH_LIMIT,
     ) -> Dict[str, Any]:
-        if not query or not query.strip():
-            return {"error": "Query parameter must not be empty.", "code": "INVALID_ARGUMENT"}
-
-        bounded_limit = max(1, min(limit, MAX_SEARCH_LIMIT))
-
+        action = Permission.CODE_SEARCH.value
+        token = _get_client_token()
+        if token is None:
+            return _authentication_error(action, "missing_client")
         try:
             with get_ro_db() as conn:
-                project_id = None
-                if project and project.strip():
-                    try:
-                        proj = ProjectRepository.resolve_project(conn, project.strip())
-                    except ValueError as e:
-                        return {"error": str(e), "code": "AMBIGUOUS_PROJECT"}
-                    if not proj:
-                        return {"error": f"Project '{project}' not found.", "code": "PROJECT_NOT_FOUND"}
-                    project_id = proj.id
+                client, auth_reason = _authenticate_client(conn, token)
+                if auth_reason is not None or client is None:
+                    return _authentication_error(
+                        action,
+                        auth_reason or "invalid_client_token",
+                        client_id=client.id if client is not None else None,
+                    )
 
+                if not query or not query.strip():
+                    return {"error": "Query parameter must not be empty.", "code": "INVALID_ARGUMENT"}
+
+                bounded_limit = max(1, min(limit, MAX_SEARCH_LIMIT))
+
+                proj: Optional[ProjectRecord] = None
+                if project and project.strip():
+                    proj, lookup_error = _resolve_project_for_client(
+                        conn,
+                        token,
+                        client,
+                        Permission.CODE_SEARCH,
+                        action,
+                        project,
+                    )
+                    if lookup_error is not None:
+                        return lookup_error
+                    assert proj is not None
+
+                permitted, deny_reason = _search_scope_permitted(
+                    conn, token, client, Permission.CODE_SEARCH, proj
+                )
+                if not permitted:
+                    _record_audit_event(
+                        client_id=client.id,
+                        action=action,
+                        allowed=False,
+                        reason=deny_reason,
+                        project_id=proj.id if proj is not None else None,
+                    )
+                    return {"error": "Access denied.", "code": "ACCESS_DENIED"}
+
+                project_id = proj.id if proj is not None else None
                 truncated = False
                 try:
                     raw_results, truncated = IndexRepository.search_code_filtered(
@@ -221,6 +590,13 @@ def create_mcp_server() -> MCPServer:
                         if term.replace('"', "")
                     )
                     if not safe_terms:
+                        audit_error = _audit_allowed_or_error(
+                            client_id=client.id,
+                            action=action,
+                            project_id=project_id,
+                        )
+                        if audit_error:
+                            return audit_error
                         return {"query": query, "count": 0, "results": [], "truncated": False}
                     try:
                         raw_results, truncated = IndexRepository.search_code_filtered(
@@ -230,6 +606,7 @@ def create_mcp_server() -> MCPServer:
                         return {"error": f"Invalid search query syntax: {e}", "code": "QUERY_SYNTAX_ERROR"}
 
                 results = []
+                redacted_total = 0
                 for r in raw_results:
                     # Mandatory global exclusion and root-containment check, even if root is missing.
                     if not is_indexed_entry_allowed(
@@ -239,6 +616,16 @@ def create_mcp_server() -> MCPServer:
                     ):
                         continue
 
+                    decision = _evaluate_readonly(
+                        conn,
+                        token,
+                        Permission.CODE_SEARCH,
+                        project_id=r["project_id"],
+                        rel_path=r["rel_path"],
+                    )
+                    if not decision.allowed:
+                        continue
+
                     freshness_info = _verify_result_freshness(
                         abs_path_str=r["abs_path"],
                         indexed_mtime=r.get("mtime", 0.0),
@@ -246,17 +633,31 @@ def create_mcp_server() -> MCPServer:
                         indexed_sha256=r.get("sha256", ""),
                     )
 
+                    snippet_result = apply_redaction(
+                        r.get("snippet", "") or "", decision.redaction_policy
+                    )
+                    redacted_total += snippet_result.redacted_count
+                    snippet = "" if snippet_result.blocked else (snippet_result.text or "")
+
+                    error_message = r.get("error_message")
+                    if error_message is not None:
+                        error_result = apply_redaction(
+                            str(error_message), decision.redaction_policy
+                        )
+                        redacted_total += error_result.redacted_count
+                        error_message = None if error_result.blocked else error_result.text
+
                     result_item: Dict[str, Any] = {
                         "file_id": r["file_id"],
                         "project_id": r["project_id"],
                         "project_name": r["project_name"],
                         "rel_path": r["rel_path"],
                         "abs_path": r["abs_path"],
-                        "snippet": r.get("snippet", ""),
+                        "snippet": snippet,
                         "is_fresh": freshness_info["is_fresh"],
                         "freshness": freshness_info["freshness"],
                         "has_syntax_error": bool(r.get("has_syntax_error")),
-                        "error_message": r.get("error_message"),
+                        "error_message": error_message,
                     }
                     if not freshness_info["is_fresh"]:
                         result_item["warning"] = (
@@ -264,6 +665,15 @@ def create_mcp_server() -> MCPServer:
                         )
 
                     results.append(result_item)
+
+                audit_error = _audit_allowed_or_error(
+                    client_id=client.id,
+                    action=action,
+                    project_id=project_id,
+                    redacted_count=redacted_total,
+                )
+                if audit_error:
+                    return audit_error
 
                 return {
                     "query": query,
@@ -278,8 +688,8 @@ def create_mcp_server() -> MCPServer:
             }
         except SchemaVersionError as e:
             return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
-        except sqlite3.Error as e:
-            return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
+        except sqlite3.Error:
+            return {"error": "Database read error.", "code": "DATABASE_ERROR"}
 
     @server.tool(
         description=(
@@ -292,23 +702,53 @@ def create_mcp_server() -> MCPServer:
         project: Optional[str] = None,
         limit: int = DEFAULT_SEARCH_LIMIT,
     ) -> Dict[str, Any]:
-        if not query or not query.strip():
-            return {"error": "Query parameter must not be empty.", "code": "INVALID_ARGUMENT"}
-
-        bounded_limit = max(1, min(limit, MAX_SEARCH_LIMIT))
-
+        action = Permission.SYMBOL_SEARCH.value
+        token = _get_client_token()
+        if token is None:
+            return _authentication_error(action, "missing_client")
         try:
             with get_ro_db() as conn:
-                project_id = None
-                if project and project.strip():
-                    try:
-                        proj = ProjectRepository.resolve_project(conn, project.strip())
-                    except ValueError as e:
-                        return {"error": str(e), "code": "AMBIGUOUS_PROJECT"}
-                    if not proj:
-                        return {"error": f"Project '{project}' not found.", "code": "PROJECT_NOT_FOUND"}
-                    project_id = proj.id
+                client, auth_reason = _authenticate_client(conn, token)
+                if auth_reason is not None or client is None:
+                    return _authentication_error(
+                        action,
+                        auth_reason or "invalid_client_token",
+                        client_id=client.id if client is not None else None,
+                    )
 
+                if not query or not query.strip():
+                    return {"error": "Query parameter must not be empty.", "code": "INVALID_ARGUMENT"}
+
+                bounded_limit = max(1, min(limit, MAX_SEARCH_LIMIT))
+
+                proj: Optional[ProjectRecord] = None
+                if project and project.strip():
+                    proj, lookup_error = _resolve_project_for_client(
+                        conn,
+                        token,
+                        client,
+                        Permission.SYMBOL_SEARCH,
+                        action,
+                        project,
+                    )
+                    if lookup_error is not None:
+                        return lookup_error
+                    assert proj is not None
+
+                permitted, deny_reason = _search_scope_permitted(
+                    conn, token, client, Permission.SYMBOL_SEARCH, proj
+                )
+                if not permitted:
+                    _record_audit_event(
+                        client_id=client.id,
+                        action=action,
+                        allowed=False,
+                        reason=deny_reason,
+                        project_id=proj.id if proj is not None else None,
+                    )
+                    return {"error": "Access denied.", "code": "ACCESS_DENIED"}
+
+                project_id = proj.id if proj is not None else None
                 truncated = False
                 try:
                     raw_symbols, truncated = IndexRepository.search_symbols_filtered(
@@ -321,6 +761,13 @@ def create_mcp_server() -> MCPServer:
                         if term.replace('"', "")
                     )
                     if not safe_terms:
+                        audit_error = _audit_allowed_or_error(
+                            client_id=client.id,
+                            action=action,
+                            project_id=project_id,
+                        )
+                        if audit_error:
+                            return audit_error
                         return {"query": query, "count": 0, "symbols": [], "truncated": False}
                     try:
                         raw_symbols, truncated = IndexRepository.search_symbols_filtered(
@@ -330,6 +777,7 @@ def create_mcp_server() -> MCPServer:
                         return {"error": f"Invalid symbol query syntax: {e}", "code": "QUERY_SYNTAX_ERROR"}
 
                 symbols = []
+                redacted_total = 0
                 for s in raw_symbols:
                     # Mandatory global exclusion and root-containment check, even if root is missing.
                     if not is_indexed_entry_allowed(
@@ -339,12 +787,30 @@ def create_mcp_server() -> MCPServer:
                     ):
                         continue
 
+                    decision = _evaluate_readonly(
+                        conn,
+                        token,
+                        Permission.SYMBOL_SEARCH,
+                        project_id=s["project_id"],
+                        rel_path=s["rel_path"],
+                    )
+                    if not decision.allowed:
+                        continue
+
                     freshness_info = _verify_result_freshness(
                         abs_path_str=s["abs_path"],
                         indexed_mtime=s.get("mtime", 0.0),
                         indexed_size=s.get("size", 0),
                         indexed_sha256=s.get("sha256", ""),
                     )
+
+                    docstring = s.get("docstring")
+                    if docstring is not None:
+                        doc_result = apply_redaction(
+                            str(docstring), decision.redaction_policy
+                        )
+                        redacted_total += doc_result.redacted_count
+                        docstring = None if doc_result.blocked else doc_result.text
 
                     sym_item: Dict[str, Any] = {
                         "symbol_id": s["symbol_id"],
@@ -357,7 +823,7 @@ def create_mcp_server() -> MCPServer:
                         "abs_path": s["abs_path"],
                         "start_line": s["start_line"],
                         "end_line": s["end_line"],
-                        "docstring": s["docstring"],
+                        "docstring": docstring,
                         "is_fresh": freshness_info["is_fresh"],
                         "freshness": freshness_info["freshness"],
                     }
@@ -367,6 +833,15 @@ def create_mcp_server() -> MCPServer:
                         )
 
                     symbols.append(sym_item)
+
+                audit_error = _audit_allowed_or_error(
+                    client_id=client.id,
+                    action=action,
+                    project_id=project_id,
+                    redacted_count=redacted_total,
+                )
+                if audit_error:
+                    return audit_error
 
                 return {
                     "query": query,
@@ -381,8 +856,8 @@ def create_mcp_server() -> MCPServer:
             }
         except SchemaVersionError as e:
             return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
-        except sqlite3.Error as e:
-            return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
+        except sqlite3.Error:
+            return {"error": "Database read error.", "code": "DATABASE_ERROR"}
 
     @server.tool(
         description=(
@@ -396,35 +871,71 @@ def create_mcp_server() -> MCPServer:
         start_line: Optional[int] = None,
         end_line: Optional[int] = None,
     ) -> Dict[str, Any]:
-        if not project or not project.strip():
-            return {"error": "Project parameter must not be empty.", "code": "INVALID_ARGUMENT"}
-        if not rel_path or not rel_path.strip():
-            return {"error": "rel_path parameter must not be empty.", "code": "INVALID_ARGUMENT"}
-
-        clean_rel = rel_path.strip().replace("\\", "/")
-        p_check = Path(rel_path.strip())
-
-        # Enforce strict relative path semantics; reject absolute paths, drive letters, and null bytes
-        if (
-            p_check.is_absolute()
-            or clean_rel.startswith("/")
-            or (len(clean_rel) > 1 and clean_rel[1] == ":")
-            or clean_rel.startswith("\\")
-            or "\0" in clean_rel
-        ):
-            return {
-                "error": "rel_path must be a relative path within the project root, not an absolute path.",
-                "code": "PATH_TRAVERSAL",
-            }
-
+        action = Permission.FILE_CONTEXT.value
+        token = _get_client_token()
+        if token is None:
+            return _authentication_error(action, "missing_client")
         try:
             with get_ro_db() as conn:
-                try:
-                    proj = ProjectRepository.resolve_project(conn, project.strip())
-                except ValueError as e:
-                    return {"error": str(e), "code": "AMBIGUOUS_PROJECT"}
-                if not proj:
-                    return {"error": f"Project '{project}' not found.", "code": "PROJECT_NOT_FOUND"}
+                client, auth_reason = _authenticate_client(conn, token)
+                if auth_reason is not None or client is None:
+                    return _authentication_error(
+                        action,
+                        auth_reason or "invalid_client_token",
+                        client_id=client.id if client is not None else None,
+                    )
+
+                if not project or not project.strip():
+                    return {"error": "Project parameter must not be empty.", "code": "INVALID_ARGUMENT"}
+                if not rel_path or not rel_path.strip():
+                    return {"error": "rel_path parameter must not be empty.", "code": "INVALID_ARGUMENT"}
+
+                clean_rel = rel_path.strip().replace("\\", "/")
+                p_check = Path(rel_path.strip())
+
+                # Enforce strict relative path semantics; reject absolute paths, drive letters, and null bytes
+                if (
+                    p_check.is_absolute()
+                    or clean_rel.startswith("/")
+                    or (len(clean_rel) > 1 and clean_rel[1] == ":")
+                    or clean_rel.startswith("\\")
+                    or "\0" in clean_rel
+                ):
+                    return {
+                        "error": "rel_path must be a relative path within the project root, not an absolute path.",
+                        "code": "PATH_TRAVERSAL",
+                    }
+
+                proj, lookup_error = _resolve_project_for_client(
+                    conn,
+                    token,
+                    client,
+                    Permission.FILE_CONTEXT,
+                    action,
+                    project,
+                )
+                if lookup_error is not None:
+                    return lookup_error
+                assert proj is not None
+
+                if not has_eligible_grant(
+                    conn,
+                    permission=Permission.FILE_CONTEXT,
+                    client_id=client.id,
+                    project_id=proj.id,
+                ):
+                    decision = _evaluate_readonly(
+                        conn,
+                        token,
+                        Permission.FILE_CONTEXT,
+                        project_id=proj.id,
+                    )
+                    return _access_denied(
+                        action,
+                        decision,
+                        client_id=client.id,
+                        project_id=proj.id,
+                    )
 
                 project_root = Path(proj.root_path).resolve()
                 try:
@@ -434,6 +945,22 @@ def create_mcp_server() -> MCPServer:
                         "error": "Path traversal detected: target path is outside project root directory.",
                         "code": "PATH_TRAVERSAL",
                     }
+
+                decision = _evaluate_readonly(
+                    conn,
+                    token,
+                    Permission.FILE_CONTEXT,
+                    project_id=proj.id,
+                    rel_path=norm_rel_posix,
+                )
+                if not decision.allowed:
+                    return _access_denied(
+                        action,
+                        decision,
+                        client_id=client.id,
+                        project_id=proj.id,
+                        target_path=norm_rel_posix,
+                    )
 
                 # Exclusion policy guard (both lexical path and resolved target)
                 if (
@@ -498,6 +1025,58 @@ def create_mcp_server() -> MCPServer:
                 symbols = IndexRepository.get_symbols_by_file_id(conn, file_rec.id)
                 imports = IndexRepository.get_imports_by_file_id(conn, file_rec.id)
 
+                policy = decision.redaction_policy
+                redacted_total = 0
+                blocked = False
+
+                def _apply_text(value: Optional[str]) -> Optional[str]:
+                    nonlocal redacted_total, blocked
+                    if value is None:
+                        return None
+                    redaction = apply_redaction(value, policy)
+                    redacted_total += redaction.redacted_count
+                    if redaction.blocked:
+                        blocked = True
+                        return None
+                    return redaction.text
+
+                redacted_content = _apply_text("\n".join(numbered_lines))
+
+                redacted_symbols: List[Dict[str, Any]] = []
+                for symbol in symbols:
+                    new_symbol = dict(symbol)
+                    if new_symbol.get("docstring") is not None:
+                        new_symbol["docstring"] = _apply_text(
+                            str(new_symbol["docstring"])
+                        )
+                    redacted_symbols.append(new_symbol)
+
+                redacted_imports: List[Dict[str, Any]] = []
+                for imp in imports:
+                    new_imp = dict(imp)
+                    for field_name in ("module", "name", "alias"):
+                        if new_imp.get(field_name) is not None:
+                            new_imp[field_name] = _apply_text(str(new_imp[field_name]))
+                    redacted_imports.append(new_imp)
+
+                redacted_error_message = _apply_text(file_rec.error_message)
+
+                if blocked:
+                    audit_error = _audit_allowed_or_error(
+                        client_id=client.id,
+                        action=action,
+                        project_id=proj.id,
+                        target_path=norm_rel_posix,
+                        redacted_count=redacted_total,
+                    )
+                    if audit_error:
+                        return audit_error
+                    return {
+                        "error": "Response withheld: secret material detected.",
+                        "code": "SECRET_BLOCKED",
+                        "redacted_count": redacted_total,
+                    }
+
                 response_data: Dict[str, Any] = {
                     "project_id": proj.id,
                     "project_name": proj.name,
@@ -506,12 +1085,12 @@ def create_mcp_server() -> MCPServer:
                     "is_fresh": is_fresh,
                     "freshness": freshness,
                     "has_syntax_error": file_rec.has_syntax_error,
-                    "error_message": file_rec.error_message,
+                    "error_message": redacted_error_message,
                     "total_lines": total_lines,
                     "line_range": {"start": s_line, "end": e_line},
-                    "content": "\n".join(numbered_lines),
-                    "symbols": symbols,
-                    "imports": imports,
+                    "content": redacted_content or "",
+                    "symbols": redacted_symbols,
+                    "imports": redacted_imports,
                 }
                 if not is_fresh:
                     response_data["warning"] = (
@@ -519,6 +1098,15 @@ def create_mcp_server() -> MCPServer:
                         "may be out of date. Run 'dna scan' to reconcile."
                     )
 
+                audit_error = _audit_allowed_or_error(
+                    client_id=client.id,
+                    action=action,
+                    project_id=proj.id,
+                    target_path=norm_rel_posix,
+                    redacted_count=redacted_total,
+                )
+                if audit_error:
+                    return audit_error
                 return response_data
         except FileNotFoundError:
             return {
@@ -527,8 +1115,8 @@ def create_mcp_server() -> MCPServer:
             }
         except SchemaVersionError as e:
             return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
-        except sqlite3.Error as e:
-            return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
+        except sqlite3.Error:
+            return {"error": "Database read error.", "code": "DATABASE_ERROR"}
 
     return server
 

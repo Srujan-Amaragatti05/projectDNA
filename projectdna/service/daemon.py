@@ -36,6 +36,7 @@ from projectdna.security import (
     list_clients,
     list_grants,
     list_recent_audit_logs,
+    record_audit_log,
     revoke_client,
     revoke_grant,
 )
@@ -77,6 +78,19 @@ def _optional_nonempty_string(payload: Dict[str, Any], field_name: str) -> Optio
             code="BAD_REQUEST",
         )
     return value.strip()
+
+
+def _optional_text(payload: Dict[str, Any], field_name: str) -> Optional[str]:
+    value = payload.get(field_name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise IPCClientError(
+            f"'{field_name}' must be a string when provided.",
+            code="BAD_REQUEST",
+        )
+    stripped = value.strip()
+    return stripped or None
 
 
 def _validate_iso_expiry(value: Any) -> Optional[str]:
@@ -796,6 +810,65 @@ class ProjectDNAService:
                     "status": "revoked",
                     "already_revoked": already_revoked,
                 }
+
+        elif action == "audit.record":
+            client_id = _optional_positive_int(payload, "client_id")
+            action_raw = payload.get("action")
+            if not isinstance(action_raw, str) or not action_raw.strip():
+                raise IPCClientError(
+                    "Payload requires an 'action' string.", code="BAD_REQUEST"
+                )
+            try:
+                audit_permission = parse_permission(action_raw.strip())
+            except ValueError:
+                raise IPCClientError("Unknown audit action.", code="BAD_REQUEST") from None
+
+            allowed = payload.get("allowed")
+            if not isinstance(allowed, bool):
+                raise IPCClientError(
+                    "'allowed' must be a boolean.", code="BAD_REQUEST"
+                )
+            reason = payload.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise IPCClientError(
+                    "Payload requires a 'reason' string.", code="BAD_REQUEST"
+                )
+            project_id = _optional_positive_int(payload, "project_id")
+            target_path = _optional_text(payload, "target_path")
+            destination = _optional_text(payload, "destination")
+            redacted_count = payload.get("redacted_count", 0)
+            if redacted_count is None:
+                redacted_count = 0
+            if (
+                isinstance(redacted_count, bool)
+                or not isinstance(redacted_count, int)
+                or redacted_count < 0
+            ):
+                raise IPCClientError(
+                    "'redacted_count' must be a non-negative integer.",
+                    code="BAD_REQUEST",
+                )
+
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                with self._write_transaction(conn):
+                    if client_id is not None and get_client(conn, client_id) is None:
+                        raise IPCClientError(
+                            "Client not found.", code="CLIENT_NOT_FOUND"
+                        )
+                    audit_id = record_audit_log(
+                        conn,
+                        client_id=client_id,
+                        action=audit_permission.value,
+                        allowed=allowed,
+                        reason=reason.strip(),
+                        project_id=project_id,
+                        target_path=target_path,
+                        redacted_count=redacted_count,
+                        destination=destination,
+                    )
+                return {"audit_id": audit_id, "recorded": True}
 
         elif action == "audit.list":
             client_id = _optional_positive_int(payload, "client_id")

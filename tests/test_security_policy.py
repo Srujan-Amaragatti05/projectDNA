@@ -13,6 +13,7 @@ from projectdna.security import (
     create_client,
     create_grant,
     evaluate_policy,
+    has_eligible_grant,
     list_audit_logs,
     revoke_client,
     revoke_grant,
@@ -241,6 +242,89 @@ def test_policy_enforces_path_restrictions(conn, client):
     assert missing_path.reason == "path_restriction_violation"
 
 
+def test_has_eligible_grant_ignores_path_but_rejects_inactive_or_out_of_scope(
+    conn, client, project, tmp_path: Path
+):
+    other_project = ProjectRepository.create_project(
+        conn, "EligibleOtherProject", (tmp_path / "eligible_other").as_posix()
+    )
+
+    assert (
+        has_eligible_grant(
+            conn,
+            permission=Permission.FILE_CONTEXT,
+            client_id=client.client_id,
+            project_id=project.id,
+        )
+        is False
+    )
+
+    path_grant = create_grant(
+        conn,
+        client_id=client.client_id,
+        permission=Permission.FILE_CONTEXT,
+        project_id=project.id,
+        path_pattern="src/**",
+    )
+    assert (
+        has_eligible_grant(
+            conn,
+            permission=Permission.FILE_CONTEXT,
+            client_id=client.client_id,
+            project_id=project.id,
+        )
+        is True
+    )
+    assert (
+        has_eligible_grant(
+            conn,
+            permission=Permission.FILE_CONTEXT,
+            client_id=client.client_id,
+            project_id=other_project.id,
+        )
+        is False
+    )
+    assert (
+        has_eligible_grant(
+            conn,
+            permission=Permission.FILE_CONTEXT,
+            client_id=client.client_id,
+            project_id=project.id,
+            destination="/tmp/export",
+        )
+        is False
+    )
+
+    revoke_grant(conn, path_grant.id)
+    assert (
+        has_eligible_grant(
+            conn,
+            permission=Permission.FILE_CONTEXT,
+            client_id=client.client_id,
+            project_id=project.id,
+        )
+        is False
+    )
+
+    create_grant(
+        conn,
+        client_id=client.client_id,
+        permission=Permission.FILE_CONTEXT,
+        project_id=project.id,
+        expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+    assert (
+        has_eligible_grant(
+            conn,
+            permission=Permission.FILE_CONTEXT,
+            client_id=client.client_id,
+            project_id=project.id,
+        )
+        is False
+    )
+    assert list_audit_logs(conn) == []
+
+
 def test_policy_enforces_destination_restrictions(conn, client):
     grant = create_grant(
         conn,
@@ -329,6 +413,40 @@ def test_policy_allows_valid_grant_and_audits_allow(conn, client, project):
     assert log.redacted_count == 2
     assert log.destination == "workspace"
     assert client.token not in repr(log)
+
+
+def test_policy_persist_audit_false_evaluates_without_writing(conn, client, project):
+    create_grant(
+        conn,
+        client_id=client.client_id,
+        permission=Permission.FILE_CONTEXT,
+        project_id=project.id,
+        path_pattern="src/**",
+        redaction_policy="redact",
+    )
+
+    decision = evaluate_policy(
+        conn,
+        client_token=client.token,
+        permission=Permission.FILE_CONTEXT,
+        project_id=project.id,
+        rel_path="src/app.py",
+        persist_audit=False,
+    )
+    assert decision.allowed is True
+    assert decision.redaction_policy == "redact"
+    assert list_audit_logs(conn) == []
+
+    denied = evaluate_policy(
+        conn,
+        client_token="invalid-token-value",
+        permission=Permission.FILE_CONTEXT,
+        project_id=project.id,
+        persist_audit=False,
+    )
+    assert denied.allowed is False
+    assert denied.reason == "invalid_client_token"
+    assert list_audit_logs(conn) == []
 
 
 def test_policy_audit_logs_persist_allow_and_deny_events(conn, client, project):

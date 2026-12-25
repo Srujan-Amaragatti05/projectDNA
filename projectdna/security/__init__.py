@@ -31,7 +31,11 @@ from projectdna.security.grants import (
     revoke_grant,
 )
 from projectdna.security.permissions import Permission, RedactionPolicy
-from projectdna.security.policy import AuthorizationDecision, evaluate_policy
+from projectdna.security.policy import (
+    AuthorizationDecision,
+    evaluate_policy,
+    has_eligible_grant,
+)
 from projectdna.security.redaction import (
     RedactionResult,
     SecretDetection,
@@ -63,6 +67,7 @@ __all__ = [
     "find_client_by_token",
     "get_client",
     "get_grant",
+    "has_eligible_grant",
     "hash_client_token",
     "list_audit_logs",
     "list_clients",
