@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Dict, Tuple, Union
 
 from projectdna.db.repository import IndexRepository, ProjectRepository, normalize_path
-from projectdna.indexer.exclusions import is_indexable_python_file
+from projectdna.indexer.exclusions import is_indexable_python_file, resolve_within_root
 from projectdna.indexer.parser import parse_python_file
 from projectdna.indexer.scanner import DirectoryScanner, normalize_root_path
 from projectdna.models import ScanChangeSet
@@ -21,14 +21,7 @@ class IndexingPipeline:
         Returns (resolved_abs_path, normalized_rel_path_str).
         """
         resolved_root = normalize_root_path(root_path)
-        resolved_path = Path(path).resolve()
-
-        try:
-            rel = resolved_path.relative_to(resolved_root)
-        except ValueError:
-            raise ValueError(f"Path '{resolved_path}' is outside project root '{resolved_root}'")
-
-        return resolved_path, rel.as_posix()
+        return resolve_within_root(path, resolved_root)
 
     @classmethod
     def index_project(
@@ -52,9 +45,18 @@ class IndexingPipeline:
         # 2. Process additions and modifications
         for rel_path in changes.added + changes.modified:
             file_abs = root / rel_path
-            if not file_abs.exists() or not is_indexable_python_file(file_abs, root_path=root):
+            try:
+                resolved_abs, validated_rel = cls.validate_path_in_root(file_abs, root)
+            except (ValueError, OSError, RuntimeError):
                 continue
-            parsed = parse_python_file(file_abs, rel_path=rel_path, root_path=root)
+            if (
+                not resolved_abs.exists()
+                or not resolved_abs.is_file()
+                or not is_indexable_python_file(file_abs, root_path=root)
+                or not is_indexable_python_file(resolved_abs, root_path=root)
+            ):
+                continue
+            parsed = parse_python_file(resolved_abs, rel_path=validated_rel, root_path=root)
             IndexRepository.upsert_indexed_file(conn, project_id, parsed)
 
         # 3. Update project last_scanned_at
@@ -82,14 +84,14 @@ class IndexingPipeline:
         root = normalize_root_path(root_path)
         try:
             abs_p, rel_p = cls.validate_path_in_root(file_path, root)
-        except ValueError:
+        except (ValueError, OSError, RuntimeError):
             return False
 
         if not abs_p.exists():
             # File was removed
             return IndexRepository.delete_file_by_rel_path(conn, project_id, rel_p)
 
-        if not is_indexable_python_file(abs_p, root_path=root):
+        if not abs_p.is_file() or not is_indexable_python_file(file_path, root_path=root) or not is_indexable_python_file(abs_p, root_path=root):
             # If it became excluded (e.g. renamed or matched rule), purge from index
             IndexRepository.delete_file_by_rel_path(conn, project_id, rel_p)
             return False

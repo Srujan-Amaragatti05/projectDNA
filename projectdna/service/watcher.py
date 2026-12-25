@@ -9,9 +9,8 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from projectdna.indexer.exclusions import (
-    is_directory_excluded,
     is_indexable_python_file,
-    is_path_excluded,
+    resolve_within_root,
 )
 
 DEBOUNCE_DELAY_SECONDS = 0.5
@@ -39,16 +38,15 @@ class DebouncedChangeHandler(FileSystemEventHandler):
         self._timers: Dict[str, threading.Timer] = {}
 
     def _should_handle(self, path_str: str) -> bool:
-        p = Path(path_str).resolve()
-        # Fast directory exclusion check
-        if is_path_excluded(p, root_path=self.root_path):
+        try:
+            resolved_p, _ = resolve_within_root(path_str, self.root_path)
+            if not is_indexable_python_file(path_str, root_path=self.root_path):
+                return False
+            if not is_indexable_python_file(resolved_p, root_path=self.root_path):
+                return False
+            return True
+        except (OSError, RuntimeError, ValueError):
             return False
-
-        # If it's a file, it must be python source or deleted python source
-        suffix = p.suffix.lower()
-        if suffix not in (".py", ".pyw"):
-            return False
-        return True
 
     def _enqueue_change(self, file_path_str: str) -> None:
         if not self._should_handle(file_path_str):

@@ -14,6 +14,7 @@ from rich.panel import Panel
 from projectdna import __version__
 from projectdna.db.connection import get_ro_connection
 from projectdna.db.repository import ProjectRepository, IndexRepository, normalize_path
+from projectdna.indexer.exclusions import is_indexed_entry_allowed
 from projectdna.indexer.parser import compute_file_sha256
 from projectdna.models import ProjectRecord
 from projectdna.service.ipc import (
@@ -232,8 +233,16 @@ def search_cmd(
                 raise typer.Exit(code=1)
             project_id = proj.id
 
-        code_results = IndexRepository.search_code(conn, query, project_id=project_id, limit=limit)
-        sym_results = IndexRepository.search_symbols(conn, query, project_id=project_id, limit=limit)
+        code_results = [
+            r
+            for r in IndexRepository.search_code(conn, query, project_id=project_id, limit=limit)
+            if is_indexed_entry_allowed(r.get("abs_path"), r.get("rel_path"), r.get("root_path"))
+        ]
+        sym_results = [
+            s
+            for s in IndexRepository.search_symbols(conn, query, project_id=project_id, limit=limit)
+            if is_indexed_entry_allowed(s.get("abs_path"), s.get("rel_path"), s.get("root_path"))
+        ]
 
         if not code_results and not sym_results:
             console.print(f"[dim]No matches found for query '[bold]{query}[/bold]'.[/dim]")

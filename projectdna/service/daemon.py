@@ -22,9 +22,10 @@ from projectdna.db.schema import init_schema
 from projectdna.indexer.pipeline import IndexingPipeline
 from projectdna.models import ProjectRecord
 from projectdna.service.ipc import (
+    IPCClientError,
     IPCServer,
-    write_service_state,
     remove_service_state,
+    write_service_state,
 )
 from projectdna.service.watcher import ProjectWatcherManager
 
@@ -209,17 +210,19 @@ class ProjectDNAService:
 
         elif action == "add_project":
             path_str = payload.get("path")
-            if not path_str:
-                raise ValueError("Payload missing required 'path' parameter.")
+            if not path_str or not isinstance(path_str, str):
+                raise IPCClientError("Payload missing required 'path' parameter.", code="INVALID_ARGUMENT")
 
             target_path = Path(path_str).resolve()
             if not target_path.exists():
-                raise FileNotFoundError(f"Project directory does not exist: {target_path}")
+                raise IPCClientError("Project directory does not exist.", code="NOT_FOUND")
             if not target_path.is_dir():
-                raise NotADirectoryError(f"Path is not a directory: {target_path}")
+                raise IPCClientError("Target path is not a directory.", code="INVALID_ARGUMENT")
 
             norm_root = normalize_path(target_path)
             project_name = payload.get("name") or target_path.name
+            if not isinstance(project_name, str) or not project_name.strip():
+                raise IPCClientError("Project name must be a non-empty string.", code="INVALID_ARGUMENT")
 
             with self._db_lock:
                 if not self.conn:
@@ -247,19 +250,25 @@ class ProjectDNAService:
 
         elif action == "scan_project":
             identifier = payload.get("identifier")
-            if not identifier:
-                raise ValueError("Payload missing required 'identifier' parameter.")
+            if not identifier or not isinstance(identifier, str):
+                raise IPCClientError("Payload missing required 'identifier' parameter.", code="INVALID_ARGUMENT")
 
             with self._db_lock:
                 if not self.conn:
                     raise RuntimeError("Database connection not available.")
-                proj = self._resolve_project(identifier)
+                try:
+                    proj = self._resolve_project(identifier)
+                except ValueError as exc:
+                    raise IPCClientError(
+                        "Multiple projects match that name. Specify project ID or root path.",
+                        code="AMBIGUOUS_PROJECT",
+                    ) from exc
                 if not proj:
-                    raise FileNotFoundError(f"Project '{identifier}' not found.")
+                    raise IPCClientError("Project not found.", code="NOT_FOUND")
 
                 root_path = Path(proj.root_path)
                 if not root_path.exists():
-                    raise FileNotFoundError(f"Project root directory missing on disk: {root_path}")
+                    raise IPCClientError("Project root directory is missing on disk.", code="NOT_FOUND")
 
                 summary = IndexingPipeline.index_project(self.conn, proj.id, root_path)
                 return {
@@ -271,15 +280,21 @@ class ProjectDNAService:
 
         elif action == "remove_project":
             identifier = payload.get("identifier")
-            if not identifier:
-                raise ValueError("Payload missing required 'identifier' parameter.")
+            if not identifier or not isinstance(identifier, str):
+                raise IPCClientError("Payload missing required 'identifier' parameter.", code="INVALID_ARGUMENT")
 
             with self._db_lock:
                 if not self.conn:
                     raise RuntimeError("Database connection not available.")
-                proj = self._resolve_project(identifier)
+                try:
+                    proj = self._resolve_project(identifier)
+                except ValueError as exc:
+                    raise IPCClientError(
+                        "Multiple projects match that name. Specify project ID or root path.",
+                        code="AMBIGUOUS_PROJECT",
+                    ) from exc
                 if not proj:
-                    raise FileNotFoundError(f"Project '{identifier}' not found.")
+                    raise IPCClientError("Project not found.", code="NOT_FOUND")
 
                 # Detach watcher
                 if self.watcher:
@@ -324,7 +339,7 @@ class ProjectDNAService:
             return {"stopping": True}
 
         else:
-            raise ValueError(f"Unknown action: '{action}'")
+            raise IPCClientError("Unknown action.", code="UNKNOWN_ACTION")
 
 
 def main():
