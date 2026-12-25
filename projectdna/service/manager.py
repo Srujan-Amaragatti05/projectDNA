@@ -7,28 +7,34 @@ import time
 from typing import Optional
 
 from projectdna.service.ipc import (
-    send_ipc_request,
+    IPCAuthenticationError,
+    ServiceUnavailableError,
+    is_writer_lock_held,
     read_service_state,
     remove_service_state,
-    ServiceUnavailableError,
+    send_ipc_request,
 )
 
 
-def is_service_running(probe_timeout: float = 1.0) -> bool:
+def is_service_running(probe_timeout: float = 1.0, cleanup_stale: bool = True) -> bool:
     """
     Check if the background service is actively running and responding to authenticated IPC.
-    Cleans up stale state files if process is dead or unresponsive.
+
+    Does not delete ``service.json`` on authentication failure, transient timeouts,
+    or while ``writer.lock`` indicates an active service process.
     """
     state = read_service_state()
-    if not state:
+    if state is None:
         return False
 
     try:
-        data = send_ipc_request("ping", timeout=probe_timeout)
+        data = send_ipc_request("ping", timeout=probe_timeout, cleanup_stale=cleanup_stale)
         return data.get("message") == "pong"
-    except (ServiceUnavailableError, Exception):
-        # Stale state file or dead service
-        remove_service_state()
+    except IPCAuthenticationError:
+        return False
+    except ServiceUnavailableError:
+        return False
+    except Exception:
         return False
 
 
@@ -72,11 +78,12 @@ def stop_service(timeout: float = 5.0) -> bool:
     Waits up to timeout seconds for termination.
     """
     if not is_service_running():
-        remove_service_state()
+        if not is_writer_lock_held():
+            remove_service_state()
         return True
 
     try:
-        send_ipc_request("stop", timeout=2.0)
+        send_ipc_request("stop", timeout=2.0, cleanup_stale=False)
     except Exception:
         pass
 
@@ -86,7 +93,8 @@ def stop_service(timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.2)
 
-    remove_service_state()
+    if not is_writer_lock_held():
+        remove_service_state()
     return False
 
 

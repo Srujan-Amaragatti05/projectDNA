@@ -3,7 +3,7 @@
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Callable
 
 from projectdna.models import (
     ProjectRecord,
@@ -12,6 +12,14 @@ from projectdna.models import (
     ImportRecord,
     ParsedFile,
 )
+
+# Hard ceiling on the number of raw index rows scanned while filtering out
+# stale or disallowed entries. Guarantees bounded work even when a large
+# prefix of the index is excluded or deleted on disk.
+MAX_FILTER_SCAN_ROWS = 500
+
+# Number of rows fetched per SQL batch during bounded filtering.
+_FILTER_BATCH_SIZE = 50
 
 
 def normalize_path(path: str) -> str:
@@ -425,67 +433,177 @@ class IndexRepository:
             raise
 
     @staticmethod
+    def _fetch_filtered(
+        conn: sqlite3.Connection,
+        fetch_page: Callable[[int, int], List[Dict[str, Any]]],
+        limit: int,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """
+        Fetch rows in bounded batches and return up to ``limit`` entries that pass
+        ``is_indexed_entry_allowed``, together with a ``truncated`` flag.
+
+        SQL applies LIMIT per batch (never removed). Rows are fetched with a
+        deterministic ordering and an offset so additional batches can be scanned
+        until enough valid results are found or the index is exhausted. The total
+        number of raw rows scanned is capped by ``MAX_FILTER_SCAN_ROWS`` so a long
+        prefix of stale/disallowed entries cannot cause unbounded work or hide
+        valid results that appear later in the index. ``truncated`` is True when
+        the scan ceiling stopped the scan before the requested limit was filled.
+
+        Deleted-on-disk entries remain valid (they pass exclusion/containment
+        checks) so callers can report freshness; they are only dropped by the
+        exclusion/boundary policy, not by missing-on-disk.
+        """
+        from projectdna.indexer.exclusions import is_indexed_entry_allowed
+
+        results: List[Dict[str, Any]] = []
+        scanned = 0
+        offset = 0
+        truncated = False
+        if limit <= 0:
+            return results, truncated
+        page_size = max(1, min(_FILTER_BATCH_SIZE, limit))
+
+        while len(results) < limit:
+            if scanned >= MAX_FILTER_SCAN_ROWS:
+                truncated = True
+                break
+            page = fetch_page(offset, page_size)
+            if not page:
+                break
+            stop_scan = False
+            for row in page:
+                if scanned >= MAX_FILTER_SCAN_ROWS:
+                    truncated = True
+                    stop_scan = True
+                    break
+                scanned += 1
+                if is_indexed_entry_allowed(
+                    row.get("abs_path"), row.get("rel_path"), row.get("root_path")
+                ):
+                    results.append(dict(row))
+                    if len(results) >= limit:
+                        break
+            if stop_scan or len(results) >= limit:
+                break
+            if len(page) < page_size:
+                # The query returned fewer rows than a full page: index exhausted.
+                break
+            offset += page_size
+
+        return results, truncated
+
+    @staticmethod
     def search_code(
         conn: sqlite3.Connection, query: str, project_id: Optional[int] = None, limit: int = 20
     ) -> List[Dict[str, Any]]:
-        """Search code_fts and join with files and projects."""
-        cur = conn.cursor()
-        if project_id is not None:
-            sql = """
-                SELECT f.id AS file_id, f.rel_path, f.abs_path, f.mtime, f.size, f.sha256, f.has_syntax_error, f.error_message,
-                       p.id AS project_id, p.name AS project_name, p.root_path,
-                       snippet(code_fts, 1, '[MATCH]', '[/MATCH]', '...', 15) AS snippet
-                FROM code_fts
-                JOIN files f ON f.id = code_fts.file_id
-                JOIN projects p ON p.id = f.project_id
-                WHERE code_fts MATCH ? AND f.project_id = ?
-                LIMIT ?
-            """
-            cur.execute(sql, (query, project_id, limit))
-        else:
-            sql = """
-                SELECT f.id AS file_id, f.rel_path, f.abs_path, f.mtime, f.size, f.sha256, f.has_syntax_error, f.error_message,
-                       p.id AS project_id, p.name AS project_name, p.root_path,
-                       snippet(code_fts, 1, '[MATCH]', '[/MATCH]', '...', 15) AS snippet
-                FROM code_fts
-                JOIN files f ON f.id = code_fts.file_id
-                JOIN projects p ON p.id = f.project_id
-                WHERE code_fts MATCH ?
-                LIMIT ?
-            """
-            cur.execute(sql, (query, limit))
-        return [dict(row) for row in cur.fetchall()]
+        """
+        Search code_fts and join with files and projects.
+
+        Results are bounded-filtered: SQL LIMIT is applied per batch, rows are
+        ordered deterministically, and additional batches are fetched until the
+        requested number of valid results is reached or the index is exhausted
+        (capped by MAX_FILTER_SCAN_ROWS). Every returned entry passes
+        is_indexed_entry_allowed().
+        """
+        results, _ = IndexRepository.search_code_filtered(
+            conn, query, project_id=project_id, limit=limit
+        )
+        return results
+
+    @staticmethod
+    def search_code_filtered(
+        conn: sqlite3.Connection, query: str, project_id: Optional[int] = None, limit: int = 20
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Like search_code(), also returning whether the scan ceiling truncated results."""
+        bounded_limit = max(1, int(limit))
+
+        def fetch_page(offset: int, page_size: int) -> List[Dict[str, Any]]:
+            cur = conn.cursor()
+            if project_id is not None:
+                sql = """
+                    SELECT f.id AS file_id, f.rel_path, f.abs_path, f.mtime, f.size, f.sha256, f.has_syntax_error, f.error_message,
+                           p.id AS project_id, p.name AS project_name, p.root_path,
+                           snippet(code_fts, 1, '[MATCH]', '[/MATCH]', '...', 15) AS snippet
+                    FROM code_fts
+                    JOIN files f ON f.id = code_fts.file_id
+                    JOIN projects p ON p.id = f.project_id
+                    WHERE code_fts MATCH ? AND f.project_id = ?
+                    ORDER BY f.id ASC
+                    LIMIT ? OFFSET ?
+                """
+                cur.execute(sql, (query, project_id, page_size, offset))
+            else:
+                sql = """
+                    SELECT f.id AS file_id, f.rel_path, f.abs_path, f.mtime, f.size, f.sha256, f.has_syntax_error, f.error_message,
+                           p.id AS project_id, p.name AS project_name, p.root_path,
+                           snippet(code_fts, 1, '[MATCH]', '[/MATCH]', '...', 15) AS snippet
+                    FROM code_fts
+                    JOIN files f ON f.id = code_fts.file_id
+                    JOIN projects p ON p.id = f.project_id
+                    WHERE code_fts MATCH ?
+                    ORDER BY f.id ASC
+                    LIMIT ? OFFSET ?
+                """
+                cur.execute(sql, (query, page_size, offset))
+            return [dict(row) for row in cur.fetchall()]
+
+        return IndexRepository._fetch_filtered(conn, fetch_page, bounded_limit)
 
     @staticmethod
     def search_symbols(
         conn: sqlite3.Connection, query: str, project_id: Optional[int] = None, limit: int = 20
     ) -> List[Dict[str, Any]]:
-        """Search symbol_fts and join with symbols, files, and projects."""
-        cur = conn.cursor()
-        if project_id is not None:
-            sql = """
-                SELECT s.id AS symbol_id, s.name, s.kind, s.parent_symbol, s.start_line, s.end_line, s.docstring,
-                       f.id AS file_id, f.rel_path, f.abs_path, f.mtime, f.size, f.sha256,
-                       p.id AS project_id, p.name AS project_name, p.root_path
-                FROM symbol_fts
-                JOIN symbols s ON s.id = symbol_fts.symbol_id
-                JOIN files f ON f.id = s.file_id
-                JOIN projects p ON p.id = f.project_id
-                WHERE symbol_fts MATCH ? AND f.project_id = ?
-                LIMIT ?
-            """
-            cur.execute(sql, (query, project_id, limit))
-        else:
-            sql = """
-                SELECT s.id AS symbol_id, s.name, s.kind, s.parent_symbol, s.start_line, s.end_line, s.docstring,
-                       f.id AS file_id, f.rel_path, f.abs_path, f.mtime, f.size, f.sha256,
-                       p.id AS project_id, p.name AS project_name, p.root_path
-                FROM symbol_fts
-                JOIN symbols s ON s.id = symbol_fts.symbol_id
-                JOIN files f ON f.id = s.file_id
-                JOIN projects p ON p.id = f.project_id
-                WHERE symbol_fts MATCH ?
-                LIMIT ?
-            """
-            cur.execute(sql, (query, limit))
-        return [dict(row) for row in cur.fetchall()]
+        """
+        Search symbol_fts and join with symbols, files, and projects.
+
+        Results are bounded-filtered like search_code(): SQL LIMIT per batch,
+        deterministic ordering, additional batches until enough valid results or
+        the scan ceiling, and every returned entry passes
+        is_indexed_entry_allowed().
+        """
+        results, _ = IndexRepository.search_symbols_filtered(
+            conn, query, project_id=project_id, limit=limit
+        )
+        return results
+
+    @staticmethod
+    def search_symbols_filtered(
+        conn: sqlite3.Connection, query: str, project_id: Optional[int] = None, limit: int = 20
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Like search_symbols(), also returning whether the scan ceiling truncated results."""
+        bounded_limit = max(1, int(limit))
+
+        def fetch_page(offset: int, page_size: int) -> List[Dict[str, Any]]:
+            cur = conn.cursor()
+            if project_id is not None:
+                sql = """
+                    SELECT s.id AS symbol_id, s.name, s.kind, s.parent_symbol, s.start_line, s.end_line, s.docstring,
+                           f.id AS file_id, f.rel_path, f.abs_path, f.mtime, f.size, f.sha256,
+                           p.id AS project_id, p.name AS project_name, p.root_path
+                    FROM symbol_fts
+                    JOIN symbols s ON s.id = symbol_fts.symbol_id
+                    JOIN files f ON f.id = s.file_id
+                    JOIN projects p ON p.id = f.project_id
+                    WHERE symbol_fts MATCH ? AND f.project_id = ?
+                    ORDER BY f.id ASC, s.id ASC
+                    LIMIT ? OFFSET ?
+                """
+                cur.execute(sql, (query, project_id, page_size, offset))
+            else:
+                sql = """
+                    SELECT s.id AS symbol_id, s.name, s.kind, s.parent_symbol, s.start_line, s.end_line, s.docstring,
+                           f.id AS file_id, f.rel_path, f.abs_path, f.mtime, f.size, f.sha256,
+                           p.id AS project_id, p.name AS project_name, p.root_path
+                    FROM symbol_fts
+                    JOIN symbols s ON s.id = symbol_fts.symbol_id
+                    JOIN files f ON f.id = s.file_id
+                    JOIN projects p ON p.id = f.project_id
+                    WHERE symbol_fts MATCH ?
+                    ORDER BY f.id ASC, s.id ASC
+                    LIMIT ? OFFSET ?
+                """
+                cur.execute(sql, (query, page_size, offset))
+            return [dict(row) for row in cur.fetchall()]
+
+        return IndexRepository._fetch_filtered(conn, fetch_page, bounded_limit)

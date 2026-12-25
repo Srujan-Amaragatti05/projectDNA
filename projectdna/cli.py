@@ -14,6 +14,8 @@ from rich.panel import Panel
 from projectdna import __version__
 from projectdna.db.connection import get_ro_connection
 from projectdna.db.repository import ProjectRepository, IndexRepository, normalize_path
+from projectdna.db.schema import SchemaVersionError
+from projectdna.indexer.exclusions import is_indexed_entry_allowed
 from projectdna.indexer.parser import compute_file_sha256
 from projectdna.models import ProjectRecord
 from projectdna.service.ipc import (
@@ -94,6 +96,9 @@ def list_cmd():
     except FileNotFoundError:
         console.print("[dim]No ProjectDNA database found. No projects are currently registered.[/dim]")
         raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
 
     try:
         projects = ProjectRepository.list_projects(conn)
@@ -133,6 +138,9 @@ def status_cmd(
         conn = get_ro_connection()
     except FileNotFoundError:
         err_console.print("[red]Error:[/red] No ProjectDNA database found. No projects are registered.")
+        raise typer.Exit(code=1)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1)
 
     try:
@@ -222,6 +230,9 @@ def search_cmd(
     except FileNotFoundError:
         console.print("[dim]No ProjectDNA database found. No projects are registered to search.[/dim]")
         raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
 
     try:
         project_id = None
@@ -232,12 +243,37 @@ def search_cmd(
                 raise typer.Exit(code=1)
             project_id = proj.id
 
-        code_results = IndexRepository.search_code(conn, query, project_id=project_id, limit=limit)
-        sym_results = IndexRepository.search_symbols(conn, query, project_id=project_id, limit=limit)
+        raw_code, code_truncated = IndexRepository.search_code_filtered(
+            conn, query, project_id=project_id, limit=limit
+        )
+        raw_symbols, symbols_truncated = IndexRepository.search_symbols_filtered(
+            conn, query, project_id=project_id, limit=limit
+        )
+        code_results = [
+            r
+            for r in raw_code
+            if is_indexed_entry_allowed(r.get("abs_path"), r.get("rel_path"), r.get("root_path"))
+        ]
+        sym_results = [
+            s
+            for s in raw_symbols
+            if is_indexed_entry_allowed(s.get("abs_path"), s.get("rel_path"), s.get("root_path"))
+        ]
 
         if not code_results and not sym_results:
             console.print(f"[dim]No matches found for query '[bold]{query}[/bold]'.[/dim]")
+            if code_truncated or symbols_truncated:
+                console.print(
+                    "[dim]Results may have been hidden: the search scan limit was reached before "
+                    "all indexed matches could be checked.[/dim]"
+                )
             raise typer.Exit(code=0)
+
+        if code_truncated or symbols_truncated:
+            console.print(
+                "[dim]Some results may be hidden: the search scan limit was reached before "
+                "all indexed matches could be checked.[/dim]"
+            )
 
         # Display symbol results
         if sym_results:

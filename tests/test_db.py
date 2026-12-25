@@ -65,13 +65,15 @@ def test_transactional_fts_cleanup_on_update_and_delete(tmp_path: Path):
     conn = get_rw_connection(db_file)
     init_schema(conn)
 
-    p = ProjectRepository.create_project(conn, name="test_fts", root_path=(tmp_path / "proj").as_posix())
+    proj_root = tmp_path / "proj"
+    p = ProjectRepository.create_project(conn, name="test_fts", root_path=proj_root.as_posix())
 
-    # Initial file with symbol and content
+    # Initial file with symbol and content. abs_path must be a genuine absolute path
+    # under the project root to pass path-consistency validation.
     sym1 = SymbolRecord(id=None, file_id=0, name="AlphaClass", kind="class", start_line=1, end_line=5)
     parsed = ParsedFile(
         rel_path="mod.py",
-        abs_path="/proj/mod.py",
+        abs_path=str(proj_root / "mod.py"),
         mtime=1.0,
         size=50,
         sha256="h1",
@@ -90,7 +92,7 @@ def test_transactional_fts_cleanup_on_update_and_delete(tmp_path: Path):
     sym2 = SymbolRecord(id=None, file_id=0, name="BetaClass", kind="class", start_line=1, end_line=5)
     parsed_updated = ParsedFile(
         rel_path="mod.py",
-        abs_path="/proj/mod.py",
+        abs_path=str(proj_root / "mod.py"),
         mtime=2.0,
         size=50,
         sha256="h2",
