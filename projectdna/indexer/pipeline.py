@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple, Union
 
 from projectdna.db.repository import IndexRepository, ProjectRepository, normalize_path
-from projectdna.indexer.exclusions import is_indexable_python_file, resolve_within_root
+from projectdna.indexer.exclusions import is_indexable_source_file, resolve_within_root
 from projectdna.indexer.parser import parse_python_file
+from projectdna.indexer.registry import get_parser_for_path, parse_file
 from projectdna.indexer.scanner import DirectoryScanner, normalize_root_path
 from projectdna.models import ScanChangeSet
 
@@ -27,6 +28,24 @@ class IndexingPipeline:
     @staticmethod
     def _is_cancelled(cancel_event: Optional[threading.Event]) -> bool:
         return cancel_event is not None and cancel_event.is_set()
+
+    @staticmethod
+    def _parse_source_file(
+        resolved_abs: Path,
+        validated_rel: str,
+        root: Path,
+    ):
+        """Dispatch by extension while keeping the Python AST path explicit.
+
+        Keeping ``parse_python_file`` as a module-level call preserves existing
+        Python behavior and monkeypatch compatibility for the AST parser.
+        """
+        spec = get_parser_for_path(resolved_abs)
+        if spec is not None and spec.language == "python":
+            return parse_python_file(
+                resolved_abs, rel_path=validated_rel, root_path=root
+            )
+        return parse_file(resolved_abs, rel_path=validated_rel, root_path=root)
 
     @classmethod
     def index_project(
@@ -77,11 +96,11 @@ class IndexingPipeline:
             if (
                 not resolved_abs.exists()
                 or not resolved_abs.is_file()
-                or not is_indexable_python_file(file_abs, root_path=root)
-                or not is_indexable_python_file(resolved_abs, root_path=root)
+                or not is_indexable_source_file(file_abs, root_path=root)
+                or not is_indexable_source_file(resolved_abs, root_path=root)
             ):
                 return False
-            parsed = parse_python_file(resolved_abs, rel_path=validated_rel, root_path=root)
+            parsed = cls._parse_source_file(resolved_abs, validated_rel, root)
             IndexRepository.upsert_indexed_file(conn, project_id, parsed)
             return True
 
@@ -139,11 +158,11 @@ class IndexingPipeline:
             # File was removed
             return IndexRepository.delete_file_by_rel_path(conn, project_id, rel_p)
 
-        if not abs_p.is_file() or not is_indexable_python_file(file_path, root_path=root) or not is_indexable_python_file(abs_p, root_path=root):
+        if not abs_p.is_file() or not is_indexable_source_file(file_path, root_path=root) or not is_indexable_source_file(abs_p, root_path=root):
             # If it became excluded (e.g. renamed or matched rule), purge from index
             IndexRepository.delete_file_by_rel_path(conn, project_id, rel_p)
             return False
 
-        parsed = parse_python_file(abs_p, rel_path=rel_p, root_path=root)
+        parsed = cls._parse_source_file(abs_p, rel_p, root)
         IndexRepository.upsert_indexed_file(conn, project_id, parsed)
         return True

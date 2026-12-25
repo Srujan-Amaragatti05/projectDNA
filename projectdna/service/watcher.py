@@ -9,7 +9,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from projectdna.indexer.exclusions import (
-    is_indexable_python_file,
+    is_indexable_source_file,
     resolve_within_root,
 )
 
@@ -43,9 +43,9 @@ class DebouncedChangeHandler(FileSystemEventHandler):
     def _should_handle(self, path_str: str) -> bool:
         try:
             resolved_p, _ = resolve_within_root(path_str, self.root_path)
-            if not is_indexable_python_file(path_str, root_path=self.root_path):
+            if not is_indexable_source_file(path_str, root_path=self.root_path):
                 return False
-            if not is_indexable_python_file(resolved_p, root_path=self.root_path):
+            if not is_indexable_source_file(resolved_p, root_path=self.root_path):
                 return False
             return True
         except (OSError, RuntimeError, ValueError):

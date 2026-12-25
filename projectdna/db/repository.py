@@ -1,5 +1,7 @@
 """Repository for ProjectDNA database operations."""
 
+import posixpath
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -45,19 +47,198 @@ def _bounded_graph_limit(limit: int, maximum: int = MAX_GRAPH_LIMIT) -> int:
     return max(1, min(value, maximum))
 
 
+def _source_suffix(rel_path: str) -> str:
+    return PurePosixPath((rel_path or "").replace("\\", "/")).suffix.lower()
+
+
+def _js_ts_import_candidate_rel_paths(rel_path: str, module: str) -> List[str]:
+    """Resolve relative JS/TS imports (ES modules and CommonJS require)."""
+    raw_spec = (module or "").strip().replace("\\", "/")
+    # Bundlers commonly allow query/hash suffixes; they do not affect the file.
+    spec = raw_spec.split("?", 1)[0].split("#", 1)[0]
+    if not spec:
+        return []
+
+    source_path = PurePosixPath(rel_path.replace("\\", "/"))
+    if spec.startswith("."):
+        base = source_path.parent.as_posix()
+        combined = posixpath.normpath(posixpath.join(base, spec))
+    elif spec.startswith("/"):
+        combined = posixpath.normpath(spec.lstrip("/"))
+    else:
+        # Bare package specifiers are outside the project index.
+        return []
+
+    if combined in ("", "."):
+        combined = ""
+    if combined == ".." or combined.startswith("../") or combined.startswith("/"):
+        return []
+
+    source_suffix = source_path.suffix.lower()
+    if source_suffix in (".ts", ".tsx"):
+        extension_order = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+    else:
+        extension_order = [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]
+
+    candidates: List[str] = []
+
+    def add(candidate: str) -> None:
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    spec_suffix = PurePosixPath(combined).suffix.lower()
+    if combined and spec_suffix in {
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+    }:
+        add(combined)
+        stem = combined[: -len(spec_suffix)]
+        if spec_suffix in (".js", ".jsx", ".mjs", ".cjs"):
+            add(stem + ".ts")
+            add(stem + ".tsx")
+        else:
+            add(stem + ".js")
+            add(stem + ".jsx")
+    elif combined:
+        for extension in extension_order:
+            add(combined + extension)
+    else:
+        for extension in extension_order:
+            add("index" + extension)
+
+    if combined:
+        for extension in extension_order:
+            add(f"{combined}/index{extension}")
+    return candidates
+
+
+def _read_go_module_path(project_root: str) -> Optional[str]:
+    """Read the module path from a project's go.mod when present."""
+    try:
+        go_mod = Path(project_root) / "go.mod"
+        if not go_mod.is_file():
+            return None
+        text = go_mod.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"(?m)^\s*module\s+([^\s]+)", text)
+    if not match:
+        return None
+    module_path = match.group(1).strip().strip('"').strip("`")
+    return module_path or None
+
+
+def _resolve_go_import_target(
+    conn: sqlite3.Connection,
+    project_id: int,
+    project_root: str,
+    module: str,
+    cache: Optional[Dict[str, Optional[FileRecord]]] = None,
+) -> Optional[FileRecord]:
+    """Resolve a Go import path to a representative indexed package file."""
+    from projectdna.indexer.exclusions import is_indexed_entry_allowed
+
+    raw_module = (module or "").strip()
+    if not raw_module:
+        return None
+    cache_key = f"go:{raw_module}"
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    def _finish(result: Optional[FileRecord]) -> Optional[FileRecord]:
+        if cache is not None:
+            cache[cache_key] = result
+        return result
+
+    module_path = _read_go_module_path(project_root)
+    if module_path:
+        if raw_module == module_path:
+            rel_dir = ""
+        elif raw_module.startswith(module_path + "/"):
+            rel_dir = raw_module[len(module_path) + 1 :]
+        else:
+            return _finish(None)
+    else:
+        rel_dir = raw_module.lstrip("/")
+
+    rel_dir = posixpath.normpath(rel_dir) if rel_dir else ""
+    if rel_dir in (".", ""):
+        rel_dir = ""
+    if rel_dir == ".." or rel_dir.startswith("../") or rel_dir.startswith("/"):
+        return _finish(None)
+
+    cur = conn.cursor()
+    if rel_dir:
+        pattern = f"{_escape_like(rel_dir)}/%"
+        cur.execute(
+            """
+            SELECT rel_path
+            FROM files
+            WHERE project_id = ? AND rel_path LIKE ? ESCAPE '\\'
+              AND rel_path LIKE '%.go'
+            ORDER BY rel_path ASC
+            """,
+            (project_id, pattern),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT rel_path
+            FROM files
+            WHERE project_id = ? AND rel_path LIKE '%.go'
+              AND rel_path NOT LIKE '%/%'
+            ORDER BY rel_path ASC
+            """,
+            (project_id,),
+        )
+
+    fallback: Optional[FileRecord] = None
+    for row in cur.fetchall():
+        candidate_rel = row["rel_path"]
+        if not is_indexed_entry_allowed(  # fail closed on any invalid row
+            str(Path(project_root) / candidate_rel),
+            candidate_rel,
+            project_root,
+        ):
+            continue
+        candidate = IndexRepository.get_file_by_rel_path(
+            conn, project_id, candidate_rel
+        )
+        if candidate is None or not is_indexed_entry_allowed(
+            candidate.abs_path, candidate.rel_path, project_root
+        ):
+            continue
+        if candidate_rel.endswith("_test.go"):
+            if fallback is None:
+                fallback = candidate
+            continue
+        return _finish(candidate)
+    return _finish(fallback)
+
+
 def _import_candidate_rel_paths(
     rel_path: str,
     module: str,
     name: Optional[str],
     is_from: bool,
 ) -> List[str]:
-    """Return candidate project-relative files for one Python import.
+    """Return candidate project-relative files for one import.
 
-    Absolute imports are resolved from the project root. Relative imports are
-    resolved against the importing file's package directory, preserving the
-    leading-dot depth stored by the AST parser. For ``from pkg import item``
-    a submodule ``pkg/item.py`` is preferred over ``pkg/__init__.py``.
+    Python imports keep the exact original resolution rules. Relative JS/TS
+    imports resolve against the importing file's directory with common source
+    extensions and index files. Go imports are resolved separately because a
+    package maps to a directory of files.
     """
+    suffix = _source_suffix(rel_path)
+    if suffix in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
+        return _js_ts_import_candidate_rel_paths(rel_path, module)
+    if suffix == ".go":
+        return []
+
     raw_module = (module or "").strip()
     if not raw_module and not is_from:
         return []
@@ -106,6 +287,15 @@ def _resolve_import_target(
 ) -> Optional[FileRecord]:
     """Resolve an import row to an allowed indexed file in the project."""
     from projectdna.indexer.exclusions import is_indexed_entry_allowed
+
+    if _source_suffix(rel_path) == ".go":
+        return _resolve_go_import_target(
+            conn,
+            project_id,
+            project_root,
+            module,
+            cache,
+        )
 
     for candidate in _import_candidate_rel_paths(rel_path, module, name, is_from):
         if cache is not None and candidate in cache:

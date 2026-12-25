@@ -1,4 +1,4 @@
-"""ProjectDNA CLI - Local-first Python project intelligence system."""
+"""ProjectDNA CLI - Local-first multi-language project intelligence system."""
 
 import os
 import sqlite3
@@ -70,7 +70,7 @@ class _ProjectDNATyperGroup(TyperGroup):
 
 app = typer.Typer(
     name="dna",
-    help="ProjectDNA - Local-first Python project intelligence system",
+    help="ProjectDNA - Local-first multi-language project intelligence system",
     add_completion=False,
     cls=_ProjectDNATyperGroup,
 )
@@ -148,13 +148,13 @@ def main(
         is_eager=True,
     ),
 ):
-    """ProjectDNA - Local-first Python project intelligence system."""
+    """ProjectDNA - Local-first multi-language project intelligence system."""
     pass
 
 
 @app.command(name="list")
 def list_cmd():
-    """List all registered Python projects."""
+    """List all registered projects."""
     try:
         conn = get_ro_connection()
     except FileNotFoundError:
@@ -413,7 +413,7 @@ def search_cmd(
 @app.command(name="deps")
 def deps_cmd(
     project: str = typer.Argument(..., help="Project ID, name, or canonical root path"),
-    rel_path: str = typer.Argument(..., help="Project-relative Python file path"),
+    rel_path: str = typer.Argument(..., help="Project-relative source file path"),
 ):
     """Show internal/external dependencies and reverse dependents for a file."""
     try:
