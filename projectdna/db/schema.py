@@ -8,7 +8,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 # atomic with transactions, requires no extra table, and is readable without
 # creating schema objects. Version 0 denotes an unversioned/fresh Phase 0 database.
 SCHEMA_VERSION_UNVERSIONED = 0
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 SCHEMA_STATEMENTS = [
     """
@@ -158,6 +158,30 @@ CEA_SCHEMA_STATEMENTS = [
     """,
 ]
 
+# Version 3 adds the Python call-site graph. The migration only creates the new
+# table and indexes so all v2 project, index, and CEA rows remain intact.
+CALLS_SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        caller_symbol TEXT,
+        callee_name TEXT NOT NULL,
+        line INTEGER NOT NULL,
+        col INTEGER NOT NULL
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(file_id);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls(callee_name);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_calls_caller ON calls(caller_symbol);
+    """,
+]
+
 
 class SchemaVersionError(Exception):
     """Raised when a database schema version is invalid or incompatible."""
@@ -192,6 +216,12 @@ def _migration_002_cea_core_security(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migration_003_call_graph(conn: sqlite3.Connection) -> None:
+    """Create the Python call-site table without touching v2 data."""
+    for statement in CALLS_SCHEMA_STATEMENTS:
+        conn.execute(statement)
+
+
 # Ordered registry of schema migrations. Each migration must bump version by one
 # and must execute only inside the transaction opened by init_schema().
 MIGRATIONS: Tuple[Migration, ...] = (
@@ -204,6 +234,11 @@ MIGRATIONS: Tuple[Migration, ...] = (
         version=2,
         description="CEA core security tables",
         apply=_migration_002_cea_core_security,
+    ),
+    Migration(
+        version=3,
+        description="Python call-site graph",
+        apply=_migration_003_call_graph,
     ),
 )
 

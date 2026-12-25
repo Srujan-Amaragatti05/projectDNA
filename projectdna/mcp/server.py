@@ -1118,6 +1118,478 @@ def create_mcp_server() -> MCPServer:
         except sqlite3.Error:
             return {"error": "Database read error.", "code": "DATABASE_ERROR"}
 
+    @server.tool(
+        description=(
+            "Return internal/external dependencies and reverse dependents for an indexed "
+            "Python file, with project/path policy enforcement, redaction, and freshness checks."
+        )
+    )
+    def get_file_dependencies(project: str, rel_path: str) -> Dict[str, Any]:
+        action = Permission.FILE_CONTEXT.value
+        token = _get_client_token()
+        if token is None:
+            return _authentication_error(action, "missing_client")
+        try:
+            with get_ro_db() as conn:
+                client, auth_reason = _authenticate_client(conn, token)
+                if auth_reason is not None or client is None:
+                    return _authentication_error(
+                        action,
+                        auth_reason or "invalid_client_token",
+                        client_id=client.id if client is not None else None,
+                    )
+
+                if not project or not project.strip():
+                    return {"error": "Project parameter must not be empty.", "code": "INVALID_ARGUMENT"}
+                if not rel_path or not rel_path.strip():
+                    return {"error": "rel_path parameter must not be empty.", "code": "INVALID_ARGUMENT"}
+
+                clean_rel = rel_path.strip().replace("\\", "/")
+                p_check = Path(rel_path.strip())
+                if (
+                    p_check.is_absolute()
+                    or clean_rel.startswith("/")
+                    or (len(clean_rel) > 1 and clean_rel[1] == ":")
+                    or clean_rel.startswith("\\")
+                    or "\0" in clean_rel
+                ):
+                    return {
+                        "error": "rel_path must be a relative path within the project root, not an absolute path.",
+                        "code": "PATH_TRAVERSAL",
+                    }
+
+                proj, lookup_error = _resolve_project_for_client(
+                    conn,
+                    token,
+                    client,
+                    Permission.FILE_CONTEXT,
+                    action,
+                    project,
+                )
+                if lookup_error is not None:
+                    return lookup_error
+                assert proj is not None
+
+                if not has_eligible_grant(
+                    conn,
+                    permission=Permission.FILE_CONTEXT,
+                    client_id=client.id,
+                    project_id=proj.id,
+                ):
+                    decision = _evaluate_readonly(
+                        conn,
+                        token,
+                        Permission.FILE_CONTEXT,
+                        project_id=proj.id,
+                    )
+                    return _access_denied(
+                        action,
+                        decision,
+                        client_id=client.id,
+                        project_id=proj.id,
+                    )
+
+                project_root = Path(proj.root_path).resolve()
+                try:
+                    candidate_path, norm_rel_posix = resolve_within_root(
+                        clean_rel, project_root
+                    )
+                except ValueError:
+                    return {
+                        "error": "Path traversal detected: target path is outside project root directory.",
+                        "code": "PATH_TRAVERSAL",
+                    }
+
+                decision = _evaluate_readonly(
+                    conn,
+                    token,
+                    Permission.FILE_CONTEXT,
+                    project_id=proj.id,
+                    rel_path=norm_rel_posix,
+                )
+                if not decision.allowed:
+                    return _access_denied(
+                        action,
+                        decision,
+                        client_id=client.id,
+                        project_id=proj.id,
+                        target_path=norm_rel_posix,
+                    )
+
+                if (
+                    is_path_excluded(project_root / clean_rel, root_path=project_root)
+                    or not is_indexable_python_file(project_root / clean_rel, root_path=project_root)
+                    or is_path_excluded(candidate_path, root_path=project_root)
+                    or not is_indexable_python_file(candidate_path, root_path=project_root)
+                ):
+                    return {
+                        "error": f"Access denied: '{clean_rel}' matches exclusion or non-indexable file rules.",
+                        "code": "FILE_EXCLUDED",
+                    }
+
+                file_rec = IndexRepository.get_file_by_rel_path(
+                    conn, proj.id, norm_rel_posix
+                )
+                if not file_rec:
+                    return {
+                        "error": f"File '{norm_rel_posix}' is not indexed in project '{proj.name}'.",
+                        "code": "FILE_NOT_INDEXED",
+                    }
+                if not is_indexed_entry_allowed(
+                    file_rec.abs_path, file_rec.rel_path, proj.root_path
+                ):
+                    return {
+                        "error": f"Access denied: '{clean_rel}' matches exclusion or boundary rules.",
+                        "code": "FILE_EXCLUDED",
+                    }
+
+                freshness_info = _verify_result_freshness(
+                    file_rec.abs_path, file_rec.mtime, file_rec.size, file_rec.sha256
+                )
+                if freshness_info["freshness"] == "deleted_on_disk" or not candidate_path.exists():
+                    return {
+                        "error": f"File '{norm_rel_posix}' was deleted from disk.",
+                        "code": "FILE_DELETED",
+                        "is_fresh": False,
+                        "freshness": "deleted_on_disk",
+                    }
+
+                deps = IndexRepository.get_file_dependencies(
+                    conn, proj.id, norm_rel_posix, limit=MAX_SEARCH_LIMIT
+                )
+                if deps is None:
+                    return {
+                        "error": f"File '{norm_rel_posix}' is not indexed in project '{proj.name}'.",
+                        "code": "FILE_NOT_INDEXED",
+                    }
+                reverse = IndexRepository.get_reverse_dependents(
+                    conn, proj.id, norm_rel_posix, limit=MAX_SEARCH_LIMIT
+                )
+
+                redacted_total = 0
+
+                def _apply_text(value: Any, policy_name: str) -> Any:
+                    nonlocal redacted_total
+                    if value is None:
+                        return None
+                    redaction = apply_redaction(str(value), policy_name)
+                    redacted_total += redaction.redacted_count
+                    if redaction.blocked:
+                        return None
+                    return redaction.text
+
+                internal: List[Dict[str, Any]] = []
+                for dep in deps["internal"]:
+                    if not is_indexed_entry_allowed(
+                        dep.get("abs_path"), dep.get("rel_path"), proj.root_path
+                    ):
+                        continue
+                    dep_decision = _evaluate_readonly(
+                        conn,
+                        token,
+                        Permission.FILE_CONTEXT,
+                        project_id=proj.id,
+                        rel_path=dep["rel_path"],
+                    )
+                    if not dep_decision.allowed:
+                        continue
+                    internal.append(
+                        {
+                            "file_id": dep["file_id"],
+                            "rel_path": _apply_text(
+                                dep["rel_path"], dep_decision.redaction_policy
+                            ),
+                            "abs_path": _apply_text(
+                                dep["abs_path"], dep_decision.redaction_policy
+                            ),
+                            "module": _apply_text(
+                                dep.get("module"), dep_decision.redaction_policy
+                            ),
+                            "name": _apply_text(
+                                dep.get("name"), dep_decision.redaction_policy
+                            ),
+                            "alias": _apply_text(
+                                dep.get("alias"), dep_decision.redaction_policy
+                            ),
+                            "is_from": bool(dep.get("is_from")),
+                            "is_fresh": _verify_result_freshness(
+                                dep["abs_path"],
+                                dep.get("mtime", 0.0),
+                                dep.get("size", 0),
+                                dep.get("sha256", ""),
+                            )["is_fresh"],
+                        }
+                    )
+
+                external: List[Dict[str, Any]] = []
+                for imp in deps["external"]:
+                    external.append(
+                        {
+                            "module": _apply_text(
+                                imp.get("module"), decision.redaction_policy
+                            ),
+                            "name": _apply_text(
+                                imp.get("name"), decision.redaction_policy
+                            ),
+                            "alias": _apply_text(
+                                imp.get("alias"), decision.redaction_policy
+                            ),
+                            "is_from": bool(imp.get("is_from")),
+                        }
+                    )
+
+                dependents: List[Dict[str, Any]] = []
+                if reverse is not None:
+                    for dependent in reverse["dependents"]:
+                        if not is_indexed_entry_allowed(
+                            dependent.get("abs_path"),
+                            dependent.get("rel_path"),
+                            proj.root_path,
+                        ):
+                            continue
+                        dep_decision = _evaluate_readonly(
+                            conn,
+                            token,
+                            Permission.FILE_CONTEXT,
+                            project_id=proj.id,
+                            rel_path=dependent["rel_path"],
+                        )
+                        if not dep_decision.allowed:
+                            continue
+                        dependents.append(
+                            {
+                                "file_id": dependent["file_id"],
+                                "rel_path": _apply_text(
+                                    dependent["rel_path"],
+                                    dep_decision.redaction_policy,
+                                ),
+                                "abs_path": _apply_text(
+                                    dependent["abs_path"],
+                                    dep_decision.redaction_policy,
+                                ),
+                                "module": _apply_text(
+                                    dependent.get("module"),
+                                    dep_decision.redaction_policy,
+                                ),
+                                "name": _apply_text(
+                                    dependent.get("name"),
+                                    dep_decision.redaction_policy,
+                                ),
+                                "alias": _apply_text(
+                                    dependent.get("alias"),
+                                    dep_decision.redaction_policy,
+                                ),
+                                "is_from": bool(dependent.get("is_from")),
+                            }
+                        )
+
+                response_data: Dict[str, Any] = {
+                    "project_id": proj.id,
+                    "project_name": proj.name,
+                    "rel_path": norm_rel_posix,
+                    "abs_path": candidate_path.as_posix(),
+                    "is_fresh": freshness_info["is_fresh"],
+                    "freshness": freshness_info["freshness"],
+                    "has_syntax_error": file_rec.has_syntax_error,
+                    "error_message": _apply_text(
+                        file_rec.error_message, decision.redaction_policy
+                    ),
+                    "internal": internal,
+                    "external": external,
+                    "dependents": dependents,
+                    "truncated": bool(
+                        deps["truncated"]
+                        or (reverse is not None and reverse["truncated"])
+                    ),
+                }
+                if not freshness_info["is_fresh"]:
+                    response_data["warning"] = (
+                        "Source file was modified or unreadable on disk since indexing; "
+                        "dependency data may be out of date. Run 'dna scan' to reconcile."
+                    )
+
+                audit_error = _audit_allowed_or_error(
+                    client_id=client.id,
+                    action=action,
+                    project_id=proj.id,
+                    target_path=norm_rel_posix,
+                    redacted_count=redacted_total,
+                )
+                if audit_error:
+                    return audit_error
+                return response_data
+        except FileNotFoundError:
+            return {
+                "error": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
+                "code": "DATABASE_NOT_FOUND",
+            }
+        except SchemaVersionError as e:
+            return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
+        except sqlite3.Error:
+            return {"error": "Database read error.", "code": "DATABASE_ERROR"}
+
+    @server.tool(
+        description=(
+            "Return outbound and inbound call sites for a Python symbol, with bounded results, "
+            "project/path policy enforcement, redaction, and freshness verification."
+        )
+    )
+    def get_symbol_call_graph(
+        symbol: str,
+        project: Optional[str] = None,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+    ) -> Dict[str, Any]:
+        action = Permission.SYMBOL_SEARCH.value
+        token = _get_client_token()
+        if token is None:
+            return _authentication_error(action, "missing_client")
+        try:
+            with get_ro_db() as conn:
+                client, auth_reason = _authenticate_client(conn, token)
+                if auth_reason is not None or client is None:
+                    return _authentication_error(
+                        action,
+                        auth_reason or "invalid_client_token",
+                        client_id=client.id if client is not None else None,
+                    )
+
+                if not symbol or not symbol.strip():
+                    return {"error": "Symbol parameter must not be empty.", "code": "INVALID_ARGUMENT"}
+
+                clean_symbol = symbol.strip()
+                bounded_limit = max(1, min(limit, MAX_SEARCH_LIMIT))
+
+                proj: Optional[ProjectRecord] = None
+                if project and project.strip():
+                    proj, lookup_error = _resolve_project_for_client(
+                        conn,
+                        token,
+                        client,
+                        Permission.SYMBOL_SEARCH,
+                        action,
+                        project,
+                    )
+                    if lookup_error is not None:
+                        return lookup_error
+                    assert proj is not None
+
+                permitted, deny_reason = _search_scope_permitted(
+                    conn, token, client, Permission.SYMBOL_SEARCH, proj
+                )
+                if not permitted:
+                    _record_audit_event(
+                        client_id=client.id,
+                        action=action,
+                        allowed=False,
+                        reason=deny_reason,
+                        project_id=proj.id if proj is not None else None,
+                    )
+                    return {"error": "Access denied.", "code": "ACCESS_DENIED"}
+
+                project_id = proj.id if proj is not None else None
+                graph = IndexRepository.get_symbol_call_graph(
+                    conn,
+                    clean_symbol,
+                    project_id=project_id,
+                    limit=bounded_limit,
+                )
+
+                redacted_total = 0
+
+                def _apply_call_text(value: Any, policy_name: str) -> Any:
+                    nonlocal redacted_total
+                    if value is None:
+                        return None
+                    redaction = apply_redaction(str(value), policy_name)
+                    redacted_total += redaction.redacted_count
+                    if redaction.blocked:
+                        return None
+                    return redaction.text
+
+                def _filter_direction(raw_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                    filtered: List[Dict[str, Any]] = []
+                    for call in raw_calls:
+                        if not is_indexed_entry_allowed(
+                            call.get("abs_path"),
+                            call.get("rel_path"),
+                            call.get("root_path"),
+                        ):
+                            continue
+                        call_decision = _evaluate_readonly(
+                            conn,
+                            token,
+                            Permission.SYMBOL_SEARCH,
+                            project_id=call["project_id"],
+                            rel_path=call["rel_path"],
+                        )
+                        if not call_decision.allowed:
+                            continue
+                        freshness_info = _verify_result_freshness(
+                            call["abs_path"],
+                            call.get("mtime", 0.0),
+                            call.get("size", 0),
+                            call.get("sha256", ""),
+                        )
+                        entry: Dict[str, Any] = {
+                            "call_id": call["call_id"],
+                            "caller_symbol": _apply_call_text(
+                                call.get("caller_symbol"),
+                                call_decision.redaction_policy,
+                            ),
+                            "callee_name": _apply_call_text(
+                                call.get("callee_name"),
+                                call_decision.redaction_policy,
+                            ),
+                            "line": call["line"],
+                            "col": call["col"],
+                            "file_id": call["file_id"],
+                            "project_id": call["project_id"],
+                            "project_name": call["project_name"],
+                            "rel_path": _apply_call_text(
+                                call["rel_path"], call_decision.redaction_policy
+                            ),
+                            "abs_path": _apply_call_text(
+                                call["abs_path"], call_decision.redaction_policy
+                            ),
+                            "is_fresh": freshness_info["is_fresh"],
+                            "freshness": freshness_info["freshness"],
+                        }
+                        if not freshness_info["is_fresh"]:
+                            entry["warning"] = (
+                                "Source file is modified or deleted on disk; call location may be out of date."
+                            )
+                        filtered.append(entry)
+                    return filtered
+
+                outbound = _filter_direction(graph["outbound"])
+                inbound = _filter_direction(graph["inbound"])
+
+                audit_error = _audit_allowed_or_error(
+                    client_id=client.id,
+                    action=action,
+                    project_id=project_id,
+                    redacted_count=redacted_total,
+                )
+                if audit_error:
+                    return audit_error
+
+                return {
+                    "symbol": clean_symbol,
+                    "count": len(outbound) + len(inbound),
+                    "outbound": outbound,
+                    "inbound": inbound,
+                    "truncated": bool(graph["truncated"]),
+                }
+        except FileNotFoundError:
+            return {
+                "error": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
+                "code": "DATABASE_NOT_FOUND",
+            }
+        except SchemaVersionError as e:
+            return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
+        except sqlite3.Error:
+            return {"error": "Database read error.", "code": "DATABASE_ERROR"}
+
     return server
 
 

@@ -410,6 +410,211 @@ def search_cmd(
         conn.close()
 
 
+@app.command(name="deps")
+def deps_cmd(
+    project: str = typer.Argument(..., help="Project ID, name, or canonical root path"),
+    rel_path: str = typer.Argument(..., help="Project-relative Python file path"),
+):
+    """Show internal/external dependencies and reverse dependents for a file."""
+    try:
+        conn = get_ro_connection()
+    except FileNotFoundError:
+        console.print("[dim]No ProjectDNA database found. No projects are registered.[/dim]")
+        raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    try:
+        proj = _resolve_project(conn, project)
+        if not proj:
+            err_console.print(f"[red]Error:[/red] Project '{project}' not found.")
+            raise typer.Exit(code=1)
+
+        clean_rel = rel_path.strip().replace("\\", "/")
+        if (
+            not clean_rel
+            or clean_rel.startswith("/")
+            or (len(clean_rel) > 1 and clean_rel[1] == ":")
+            or "\0" in clean_rel
+            or ".." in Path(clean_rel).parts
+        ):
+            err_console.print(
+                "[red]Error:[/red] rel_path must be a relative path within the project root."
+            )
+            raise typer.Exit(code=1)
+        norm_rel = Path(clean_rel).as_posix()
+
+        deps = IndexRepository.get_file_dependencies(
+            conn, proj.id, norm_rel, limit=200
+        )
+        if deps is None:
+            err_console.print(
+                f"[red]Error:[/red] File '{norm_rel}' is not indexed in project '{proj.name}'."
+            )
+            raise typer.Exit(code=1)
+
+        dependents = IndexRepository.get_reverse_dependents(
+            conn, proj.id, norm_rel, limit=200
+        )
+
+        console.print(
+            f"[bold cyan]Dependencies:[/bold cyan] {escape(proj.name)} / "
+            f"[bold]{escape(norm_rel)}[/bold]"
+        )
+
+        if deps["internal"]:
+            console.print(
+                f"\n[bold green]Internal Dependencies ({len(deps['internal'])}):[/bold green]"
+            )
+            table = Table(show_lines=False)
+            table.add_column("Target File", style="bold cyan")
+            table.add_column("Import", style="green")
+            table.add_column("Alias", style="dim")
+            for dep in deps["internal"]:
+                import_text = dep["module"]
+                if dep.get("is_from"):
+                    import_text = f"from {dep['module']} import"
+                    if dep.get("name"):
+                        import_text += f" {dep['name']}"
+                else:
+                    if dep.get("name"):
+                        import_text += f" {dep['name']}"
+                table.add_row(
+                    escape(dep["rel_path"]),
+                    escape(import_text),
+                    escape(dep.get("alias") or ""),
+                )
+            console.print(table)
+        else:
+            console.print("\n[dim]No internal dependencies found.[/dim]")
+
+        if deps["external"]:
+            console.print(
+                f"\n[bold yellow]External / Unresolved Imports ({len(deps['external'])}):[/bold yellow]"
+            )
+            table = Table(show_lines=False)
+            table.add_column("Module", style="yellow")
+            table.add_column("Name", style="cyan")
+            table.add_column("Alias", style="dim")
+            for imp in deps["external"]:
+                table.add_row(
+                    escape(str(imp.get("module") or "")),
+                    escape(str(imp.get("name") or "")),
+                    escape(str(imp.get("alias") or "")),
+                )
+            console.print(table)
+        else:
+            console.print("\n[dim]No external or unresolved imports found.[/dim]")
+
+        dependent_list = dependents["dependents"] if dependents else []
+        if dependent_list:
+            console.print(
+                f"\n[bold green]Reverse Dependents ({len(dependent_list)}):[/bold green]"
+            )
+            table = Table(show_lines=False)
+            table.add_column("Dependent File", style="bold cyan")
+            table.add_column("Import", style="green")
+            table.add_column("Alias", style="dim")
+            for dep in dependent_list:
+                import_text = dep["module"]
+                if dep.get("is_from"):
+                    import_text = f"from {dep['module']} import"
+                    if dep.get("name"):
+                        import_text += f" {dep['name']}"
+                elif dep.get("name"):
+                    import_text += f" {dep['name']}"
+                table.add_row(
+                    escape(dep["rel_path"]),
+                    escape(import_text),
+                    escape(dep.get("alias") or ""),
+                )
+            console.print(table)
+        else:
+            console.print("\n[dim]No reverse dependents found.[/dim]")
+
+        if deps["truncated"] or (dependents and dependents["truncated"]):
+            console.print(
+                "[dim]Some graph entries were omitted because the bounded scan/result limit was reached.[/dim]"
+            )
+    finally:
+        conn.close()
+
+
+@app.command(name="calls")
+def calls_cmd(
+    symbol: str = typer.Argument(..., help="Symbol name (simple or qualified)"),
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Filter by project ID, name, or root"
+    ),
+    limit: int = typer.Option(20, "--limit", "-n", help="Maximum calls per direction"),
+):
+    """Show outbound and inbound call sites for a symbol."""
+    if not symbol or not symbol.strip():
+        err_console.print("[red]Error:[/red] Symbol must not be empty.")
+        raise typer.Exit(code=1)
+    if limit <= 0:
+        err_console.print("[red]Error:[/red] --limit must be a positive integer.")
+        raise typer.Exit(code=1)
+
+    try:
+        conn = get_ro_connection()
+    except FileNotFoundError:
+        console.print("[dim]No ProjectDNA database found. No projects are registered.[/dim]")
+        raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    try:
+        project_id = None
+        if project:
+            proj = _resolve_project(conn, project)
+            if not proj:
+                err_console.print(f"[red]Error:[/red] Project '{project}' not found.")
+                raise typer.Exit(code=1)
+            project_id = proj.id
+
+        graph = IndexRepository.get_symbol_call_graph(
+            conn,
+            symbol.strip(),
+            project_id=project_id,
+            limit=limit,
+        )
+        outbound = graph["outbound"]
+        inbound = graph["inbound"]
+        if not outbound and not inbound:
+            console.print(
+                f"[dim]No call sites found for symbol '{escape(symbol.strip())}'.[/dim]"
+            )
+            raise typer.Exit(code=0)
+
+        def _render_calls(title: str, calls: Sequence[Dict[str, Any]]) -> None:
+            console.print(f"\n[bold {title[1]}]{title[0]} ({len(calls)}):[/bold {title[1]}]")
+            table = Table(show_lines=False)
+            table.add_column("Caller", style="bold cyan")
+            table.add_column("Callee", style="green")
+            table.add_column("Project", style="magenta")
+            table.add_column("File:Line:Col", style="dim")
+            for call in calls:
+                table.add_row(
+                    escape(str(call.get("caller_symbol") or "<module>")),
+                    escape(str(call.get("callee_name") or "")),
+                    escape(str(call.get("project_name") or "")),
+                    f"{call['rel_path']}:{call['line']}:{call['col']}",
+                )
+            console.print(table)
+
+        _render_calls(("Outbound Calls", "green"), outbound)
+        _render_calls(("Inbound Calls", "yellow"), inbound)
+        if graph["truncated"]:
+            console.print(
+                "[dim]Some call sites were omitted because the bounded scan/result limit was reached.[/dim]"
+            )
+    finally:
+        conn.close()
+
+
 @app.command(name="add")
 def add_cmd(
     path: str = typer.Argument(..., help="Path to project directory to register and monitor"),
