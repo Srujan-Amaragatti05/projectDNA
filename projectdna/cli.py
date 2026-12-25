@@ -14,6 +14,7 @@ from rich.panel import Panel
 from projectdna import __version__
 from projectdna.db.connection import get_ro_connection
 from projectdna.db.repository import ProjectRepository, IndexRepository, normalize_path
+from projectdna.db.schema import SchemaVersionError
 from projectdna.indexer.exclusions import is_indexed_entry_allowed
 from projectdna.indexer.parser import compute_file_sha256
 from projectdna.models import ProjectRecord
@@ -95,6 +96,9 @@ def list_cmd():
     except FileNotFoundError:
         console.print("[dim]No ProjectDNA database found. No projects are currently registered.[/dim]")
         raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
 
     try:
         projects = ProjectRepository.list_projects(conn)
@@ -134,6 +138,9 @@ def status_cmd(
         conn = get_ro_connection()
     except FileNotFoundError:
         err_console.print("[red]Error:[/red] No ProjectDNA database found. No projects are registered.")
+        raise typer.Exit(code=1)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1)
 
     try:
@@ -223,6 +230,9 @@ def search_cmd(
     except FileNotFoundError:
         console.print("[dim]No ProjectDNA database found. No projects are registered to search.[/dim]")
         raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
 
     try:
         project_id = None
