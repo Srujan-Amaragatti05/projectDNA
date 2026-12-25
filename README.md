@@ -200,8 +200,40 @@ CEA is ProjectDNA's local authorization, redaction, and audit layer.
   (authorization succeeded) with `redacted_count > 0`. Inspect events with
   `dna audit` or daemon IPC `audit.list`.
 
+## Local administration dashboard
+
+ProjectDNA ships a stdlib-only local dashboard for inspecting projects,
+clients, grants, and audit history and for managing clients and grants without
+opening a writable SQLite connection from the web layer:
+
+```powershell
+dna dashboard
+dna dashboard --port 8765 --no-browser
+```
+
+- The server binds strictly to `127.0.0.1`; non-loopback `--host` values are
+  rejected with a clear error. `--port 0` selects an ephemeral port.
+- Read endpoints (`/api/overview`, `/api/projects`, `/api/clients`,
+  `/api/grants`, `/api/audit`) use strict read-only SQLite connections and
+  never expose `token_hash` or plaintext client tokens. Audit queries default
+  to 50 newest events, are capped at 500, and support `?client_id=`.
+- Mutations (`POST /api/clients`, `/api/clients/<id>/revoke`, `/api/grants`,
+  `/api/grants/<id>/revoke`) go exclusively through the background service IPC
+  (`ensure_service_running()` + `send_ipc_request()`). One-time client tokens
+  are returned only by client creation.
+- Every mutating request must present the per-server random CSRF token in the
+  `X-ProjectDNA-CSRF` header. The served single-page UI is fully offline (no
+  CDN assets), renders dynamic values with `textContent`, and the server
+  validates the loopback `Host` header and sends restrictive CSP/security
+  headers.
+
 ## Known limitations
 
+- **Dashboard trust boundary**: the dashboard binds only to loopback and uses
+  CSRF protection, but it does not add OS-level user authentication. Any local
+  process or browser page able to reach the loopback port under the same OS
+  user account is inside the trust boundary; use OS account isolation and keep
+  the port local.
 - **External provider handling**: CEA only controls what ProjectDNA returns.
   Once data leaves ProjectDNA (for example, in an MCP response to an LLM or
   external agent), ProjectDNA has no control over provider logging, retention,
