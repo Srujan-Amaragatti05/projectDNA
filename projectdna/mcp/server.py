@@ -11,6 +11,7 @@ from mcp.server.mcpserver import MCPServer
 
 from projectdna.db.connection import get_ro_connection
 from projectdna.db.repository import IndexRepository, ProjectRepository, normalize_path
+from projectdna.db.schema import SchemaVersionError
 from projectdna.indexer.exclusions import (
     is_indexed_entry_allowed,
     is_indexable_python_file,
@@ -106,6 +107,8 @@ def create_mcp_server() -> MCPServer:
                 "projects": [],
                 "message": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
             }
+        except SchemaVersionError as e:
+            return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
         except sqlite3.Error as e:
             return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
 
@@ -172,6 +175,8 @@ def create_mcp_server() -> MCPServer:
                 "error": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
                 "code": "DATABASE_NOT_FOUND",
             }
+        except SchemaVersionError as e:
+            return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
         except sqlite3.Error as e:
             return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
 
@@ -271,6 +276,8 @@ def create_mcp_server() -> MCPServer:
                 "error": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
                 "code": "DATABASE_NOT_FOUND",
             }
+        except SchemaVersionError as e:
+            return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
         except sqlite3.Error as e:
             return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
 
@@ -372,6 +379,8 @@ def create_mcp_server() -> MCPServer:
                 "error": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
                 "code": "DATABASE_NOT_FOUND",
             }
+        except SchemaVersionError as e:
+            return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
         except sqlite3.Error as e:
             return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
 
@@ -516,6 +525,8 @@ def create_mcp_server() -> MCPServer:
                 "error": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
                 "code": "DATABASE_NOT_FOUND",
             }
+        except SchemaVersionError as e:
+            return {"error": str(e), "code": "SCHEMA_VERSION_ERROR"}
         except sqlite3.Error as e:
             return {"error": f"Database read error: {e}", "code": "DATABASE_ERROR"}
 

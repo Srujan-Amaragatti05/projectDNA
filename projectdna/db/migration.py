@@ -168,6 +168,18 @@ def is_database_populated(db_path: Path) -> bool:
         return db_path.stat().st_size > 0
 
 
+def _initialize_schema_file(db_path: Path) -> None:
+    """Apply pending schema migrations to a database file on the writer path."""
+    from projectdna.db.schema import init_schema
+
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        init_schema(conn)
+    finally:
+        conn.close()
+
+
 def _do_check_and_migrate(
     target_canonical_dir: Path,
     target_legacy_dir: Path,
@@ -205,6 +217,7 @@ def _do_check_and_migrate(
             )
 
         if canonical_has_data:
+            _initialize_schema_file(canonical_db)
             return canonical_db
 
         # If canonical is empty/unpopulated but legacy has data, adopt legacy
@@ -213,6 +226,7 @@ def _do_check_and_migrate(
 
     elif canonical_exists:
         verify_database_integrity(canonical_db)
+        _initialize_schema_file(canonical_db)
         return canonical_db
 
     # Case 2: Only legacy exists (or canonical is unpopulated and legacy has data)
@@ -247,8 +261,11 @@ def _do_check_and_migrate(
             dst_conn.close()
             src_conn.close()
 
-        # 3. Verify staging database integrity before promotion
+        # 3. Verify staging database integrity and apply pending schema migrations
+        #    before promotion so canonical never appears half-migrated.
         try:
+            verify_database_integrity(staging_db)
+            _initialize_schema_file(staging_db)
             verify_database_integrity(staging_db)
         except Exception:
             if staging_db.exists():
