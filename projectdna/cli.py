@@ -1,12 +1,13 @@
-"""ProjectDNA CLI - Local-first Python project intelligence system."""
+"""ProjectDNA CLI - Local-first multi-language project intelligence system."""
 
 import os
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 import typer
+from typer.core import TyperGroup
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -38,10 +39,40 @@ from projectdna.service.manager import (
     ensure_service_running,
 )
 
+
+class _ProjectDNATyperGroup(TyperGroup):
+    """Keep wildcard CLI arguments literal instead of glob-expanding argv.
+
+    Click's default Windows argument expansion runs glob() over sys.argv before
+    command parsing, which corrupts glob-valued options such as
+    ``dna grant add --path "src/**"``. ProjectDNA must receive the original
+    pattern text on every platform.
+    """
+
+    def main(
+        self,
+        args: Optional[Sequence[str]] = None,
+        prog_name: Optional[str] = None,
+        complete_var: Optional[str] = None,
+        standalone_mode: bool = True,
+        windows_expand_args: bool = False,
+        **extra: Any,
+    ) -> Any:
+        return super().main(
+            args=args,
+            prog_name=prog_name,
+            complete_var=complete_var,
+            standalone_mode=standalone_mode,
+            windows_expand_args=False,
+            **extra,
+        )
+
+
 app = typer.Typer(
     name="dna",
-    help="ProjectDNA - Local-first Python project intelligence system",
+    help="ProjectDNA - Local-first multi-language project intelligence system",
     add_completion=False,
+    cls=_ProjectDNATyperGroup,
 )
 service_app = typer.Typer(name="service", help="Manage ProjectDNA background service.")
 client_app = typer.Typer(name="client", help="Manage CEA client identities.")
@@ -117,13 +148,13 @@ def main(
         is_eager=True,
     ),
 ):
-    """ProjectDNA - Local-first Python project intelligence system."""
+    """ProjectDNA - Local-first multi-language project intelligence system."""
     pass
 
 
 @app.command(name="list")
 def list_cmd():
-    """List all registered Python projects."""
+    """List all registered projects."""
     try:
         conn = get_ro_connection()
     except FileNotFoundError:
@@ -375,6 +406,211 @@ def search_cmd(
                 )
                 console.print(f"  {formatted_snippet}")
 
+    finally:
+        conn.close()
+
+
+@app.command(name="deps")
+def deps_cmd(
+    project: str = typer.Argument(..., help="Project ID, name, or canonical root path"),
+    rel_path: str = typer.Argument(..., help="Project-relative source file path"),
+):
+    """Show internal/external dependencies and reverse dependents for a file."""
+    try:
+        conn = get_ro_connection()
+    except FileNotFoundError:
+        console.print("[dim]No ProjectDNA database found. No projects are registered.[/dim]")
+        raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    try:
+        proj = _resolve_project(conn, project)
+        if not proj:
+            err_console.print(f"[red]Error:[/red] Project '{project}' not found.")
+            raise typer.Exit(code=1)
+
+        clean_rel = rel_path.strip().replace("\\", "/")
+        if (
+            not clean_rel
+            or clean_rel.startswith("/")
+            or (len(clean_rel) > 1 and clean_rel[1] == ":")
+            or "\0" in clean_rel
+            or ".." in Path(clean_rel).parts
+        ):
+            err_console.print(
+                "[red]Error:[/red] rel_path must be a relative path within the project root."
+            )
+            raise typer.Exit(code=1)
+        norm_rel = Path(clean_rel).as_posix()
+
+        deps = IndexRepository.get_file_dependencies(
+            conn, proj.id, norm_rel, limit=200
+        )
+        if deps is None:
+            err_console.print(
+                f"[red]Error:[/red] File '{norm_rel}' is not indexed in project '{proj.name}'."
+            )
+            raise typer.Exit(code=1)
+
+        dependents = IndexRepository.get_reverse_dependents(
+            conn, proj.id, norm_rel, limit=200
+        )
+
+        console.print(
+            f"[bold cyan]Dependencies:[/bold cyan] {escape(proj.name)} / "
+            f"[bold]{escape(norm_rel)}[/bold]"
+        )
+
+        if deps["internal"]:
+            console.print(
+                f"\n[bold green]Internal Dependencies ({len(deps['internal'])}):[/bold green]"
+            )
+            table = Table(show_lines=False)
+            table.add_column("Target File", style="bold cyan")
+            table.add_column("Import", style="green")
+            table.add_column("Alias", style="dim")
+            for dep in deps["internal"]:
+                import_text = dep["module"]
+                if dep.get("is_from"):
+                    import_text = f"from {dep['module']} import"
+                    if dep.get("name"):
+                        import_text += f" {dep['name']}"
+                else:
+                    if dep.get("name"):
+                        import_text += f" {dep['name']}"
+                table.add_row(
+                    escape(dep["rel_path"]),
+                    escape(import_text),
+                    escape(dep.get("alias") or ""),
+                )
+            console.print(table)
+        else:
+            console.print("\n[dim]No internal dependencies found.[/dim]")
+
+        if deps["external"]:
+            console.print(
+                f"\n[bold yellow]External / Unresolved Imports ({len(deps['external'])}):[/bold yellow]"
+            )
+            table = Table(show_lines=False)
+            table.add_column("Module", style="yellow")
+            table.add_column("Name", style="cyan")
+            table.add_column("Alias", style="dim")
+            for imp in deps["external"]:
+                table.add_row(
+                    escape(str(imp.get("module") or "")),
+                    escape(str(imp.get("name") or "")),
+                    escape(str(imp.get("alias") or "")),
+                )
+            console.print(table)
+        else:
+            console.print("\n[dim]No external or unresolved imports found.[/dim]")
+
+        dependent_list = dependents["dependents"] if dependents else []
+        if dependent_list:
+            console.print(
+                f"\n[bold green]Reverse Dependents ({len(dependent_list)}):[/bold green]"
+            )
+            table = Table(show_lines=False)
+            table.add_column("Dependent File", style="bold cyan")
+            table.add_column("Import", style="green")
+            table.add_column("Alias", style="dim")
+            for dep in dependent_list:
+                import_text = dep["module"]
+                if dep.get("is_from"):
+                    import_text = f"from {dep['module']} import"
+                    if dep.get("name"):
+                        import_text += f" {dep['name']}"
+                elif dep.get("name"):
+                    import_text += f" {dep['name']}"
+                table.add_row(
+                    escape(dep["rel_path"]),
+                    escape(import_text),
+                    escape(dep.get("alias") or ""),
+                )
+            console.print(table)
+        else:
+            console.print("\n[dim]No reverse dependents found.[/dim]")
+
+        if deps["truncated"] or (dependents and dependents["truncated"]):
+            console.print(
+                "[dim]Some graph entries were omitted because the bounded scan/result limit was reached.[/dim]"
+            )
+    finally:
+        conn.close()
+
+
+@app.command(name="calls")
+def calls_cmd(
+    symbol: str = typer.Argument(..., help="Symbol name (simple or qualified)"),
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Filter by project ID, name, or root"
+    ),
+    limit: int = typer.Option(20, "--limit", "-n", help="Maximum calls per direction"),
+):
+    """Show outbound and inbound call sites for a symbol."""
+    if not symbol or not symbol.strip():
+        err_console.print("[red]Error:[/red] Symbol must not be empty.")
+        raise typer.Exit(code=1)
+    if limit <= 0:
+        err_console.print("[red]Error:[/red] --limit must be a positive integer.")
+        raise typer.Exit(code=1)
+
+    try:
+        conn = get_ro_connection()
+    except FileNotFoundError:
+        console.print("[dim]No ProjectDNA database found. No projects are registered.[/dim]")
+        raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    try:
+        project_id = None
+        if project:
+            proj = _resolve_project(conn, project)
+            if not proj:
+                err_console.print(f"[red]Error:[/red] Project '{project}' not found.")
+                raise typer.Exit(code=1)
+            project_id = proj.id
+
+        graph = IndexRepository.get_symbol_call_graph(
+            conn,
+            symbol.strip(),
+            project_id=project_id,
+            limit=limit,
+        )
+        outbound = graph["outbound"]
+        inbound = graph["inbound"]
+        if not outbound and not inbound:
+            console.print(
+                f"[dim]No call sites found for symbol '{escape(symbol.strip())}'.[/dim]"
+            )
+            raise typer.Exit(code=0)
+
+        def _render_calls(title: str, calls: Sequence[Dict[str, Any]]) -> None:
+            console.print(f"\n[bold {title[1]}]{title[0]} ({len(calls)}):[/bold {title[1]}]")
+            table = Table(show_lines=False)
+            table.add_column("Caller", style="bold cyan")
+            table.add_column("Callee", style="green")
+            table.add_column("Project", style="magenta")
+            table.add_column("File:Line:Col", style="dim")
+            for call in calls:
+                table.add_row(
+                    escape(str(call.get("caller_symbol") or "<module>")),
+                    escape(str(call.get("callee_name") or "")),
+                    escape(str(call.get("project_name") or "")),
+                    f"{call['rel_path']}:{call['line']}:{call['col']}",
+                )
+            console.print(table)
+
+        _render_calls(("Outbound Calls", "green"), outbound)
+        _render_calls(("Inbound Calls", "yellow"), inbound)
+        if graph["truncated"]:
+            console.print(
+                "[dim]Some call sites were omitted because the bounded scan/result limit was reached.[/dim]"
+            )
     finally:
         conn.close()
 
@@ -808,6 +1044,63 @@ def serve_cmd():
         run_stdio_server()
     except KeyboardInterrupt:
         pass
+
+
+@app.command(name="dashboard")
+def dashboard_cmd(
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        help="Loopback host to bind (must be 127.0.0.1).",
+    ),
+    port: int = typer.Option(
+        8765,
+        "--port",
+        help="Local TCP port for the dashboard (0 selects an ephemeral port).",
+    ),
+    no_browser: bool = typer.Option(
+        False,
+        "--no-browser",
+        help="Do not open the dashboard in the default browser.",
+    ),
+):
+    """Launch the local-only administration dashboard."""
+    from projectdna.dashboard.server import DashboardServer
+
+    try:
+        server = DashboardServer(host=host, port=port)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1)
+    except OSError as exc:
+        err_console.print(
+            f"[red]Error:[/red] Could not bind dashboard on {escape(host)}:{port}: "
+            f"{escape(str(exc))}"
+        )
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[bold green]ProjectDNA dashboard running at:[/bold green] {server.url}"
+    )
+    console.print("[dim]Press Ctrl+C to stop.[/dim]")
+
+    if not no_browser:
+        try:
+            import webbrowser
+
+            webbrowser.open(server.url)
+        except Exception:
+            pass
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[dim]Shutting down dashboard...[/dim]")
+    finally:
+        try:
+            server.stop()
+        except Exception:
+            server.server_close()
 
 
 if __name__ == "__main__":

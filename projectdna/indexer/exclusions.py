@@ -24,6 +24,8 @@ EXCLUDED_DIRECTORIES: Set[str] = {
     "build",
     "dist",
     "node_modules",
+    ".next",
+    "vendor",
 }
 
 # Glob patterns for sensitive files and secret keys
@@ -228,6 +230,45 @@ def is_indexable_python_file(path: Union[str, Path], root_path: Union[str, Path,
         return False
 
 
+def is_indexable_source_file(
+    path: Union[str, Path], root_path: Union[str, Path, None] = None
+) -> bool:
+    """
+    Determine if a file is a candidate for multi-language source indexing.
+
+    Supported extensions are defined by the parser registry (.py/.pyw,
+    JavaScript/TypeScript, and Go). The path must remain within root_path when
+    provided, must have a supported extension both lexically and after
+    resolution, and must not match any exclusion rule.
+    """
+    if path is None:
+        return False
+
+    raw_path = str(path).strip()
+    if not raw_path or "\0" in raw_path:
+        return False
+
+    from projectdna.indexer.registry import is_supported_source_extension
+
+    try:
+        p = Path(raw_path)
+        if not is_supported_source_extension(p.suffix.lower()):
+            return False
+
+        if root_path is not None:
+            resolved_path, _ = resolve_within_root(p, root_path)
+            if not is_supported_source_extension(resolved_path.suffix.lower()):
+                return False
+
+        return not is_path_excluded(p, root_path=root_path)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+# Clearer alias for callers that do not use the longer historical name.
+is_indexable_file = is_indexable_source_file
+
+
 def is_indexed_entry_allowed(
     abs_path: Union[str, Path, None],
     rel_path: Union[str, Path, None],
@@ -286,9 +327,9 @@ def is_indexed_entry_allowed(
 
         # Evaluate exclusions against both stored spellings (and their resolved
         # targets inside is_path_excluded) so symlink aliases cannot bypass rules.
-        if not is_indexable_python_file(norm_rel, root_path=raw_root):
+        if not is_indexable_source_file(norm_rel, root_path=raw_root):
             return False
-        if not is_indexable_python_file(raw_abs, root_path=raw_root):
+        if not is_indexable_source_file(raw_abs, root_path=raw_root):
             return False
         return True
     except (OSError, RuntimeError, ValueError, TypeError):

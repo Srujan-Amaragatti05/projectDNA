@@ -1,9 +1,11 @@
 # ProjectDNA
 
-ProjectDNA is a local-first Python project intelligence system. It indexes
-Python source (`*.py`, `*.pyw`) into SQLite with FTS5 full-text search and
-symbol records, then exposes read-only search and file-context tools to the
-`dna` CLI and a Model Context Protocol (MCP) server.
+ProjectDNA is a local-first multi-language project intelligence system. It
+indexes Python (`*.py`, `*.pyw`), JavaScript/TypeScript (`*.js`, `*.jsx`,
+`*.mjs`, `*.cjs`, `*.ts`, `*.tsx`), and Go (`*.go`) source into SQLite with FTS5
+full-text search and symbol records, then exposes read-only search, dependency,
+call-graph, and file-context tools to the `dna` CLI and a Model Context
+Protocol (MCP) server.
 
 ProjectDNA is **not** a hosted service. Project data, indexes, client grants,
 and audit history stay in a local data directory controlled by the current OS
@@ -18,16 +20,17 @@ ProjectDNA follows a strict single-writer architecture:
   indexing and filesystem watching, client/grant/revocation mutations, and
   audit writes.
 - **CLI and MCP readers**: read commands (`dna list`, `dna status`,
-  `dna search`, `dna client list`, `dna grant list`, `dna audit`) and every MCP
-  tool open a strict SQLite `mode=ro` connection. They never migrate or write
-  the database. Mutating commands go through daemon IPC.
+  `dna search`, `dna deps`, `dna calls`, `dna client list`, `dna grant list`,
+  `dna audit`) and every MCP tool open a strict SQLite `mode=ro` connection.
+  They never migrate or write the database. Mutating commands go through
+  daemon IPC.
 - **Daemon IPC**: a loopback-only (`127.0.0.1`) authenticated TCP service. Its
   random IPC token and port are stored in `service.json`, which is restricted
   to the current user (NTFS DACL on Windows; `0600` on POSIX). `writer.lock` is
   an OS advisory lock that prevents two writers on the same data directory.
 - **SQLite storage**: `dna.db` runs in WAL mode (`dna.db-wal`, `dna.db-shm`
   alongside it) with foreign keys and busy timeouts enabled. The schema version
-  is stored in SQLite's `PRAGMA user_version` (currently version 2); migrations
+  is stored in SQLite's `PRAGMA user_version` (currently version 3); migrations
   are transactional and newer/unknown schema versions fail closed.
 
 Default data directory:
@@ -70,6 +73,54 @@ dna grant add --client 1 --permission FILE_CONTEXT --project MyProject --path "s
 # Inspect recent authorization decisions
 dna audit
 ```
+
+Useful read-only graph commands (the same commands work for Python, JS/TS, and
+Go files/symbols):
+
+```powershell
+# Internal/external dependencies and reverse dependents for one file
+dna deps MyProject src/app.py
+dna deps MyProject src/app.ts
+dna deps MyProject cmd/main.go
+
+# Outbound and inbound call sites for a symbol (optional project/limit)
+dna calls calculate_total --project MyProject --limit 20
+dna calls runApp --project MyProject --limit 20
+dna calls Server.Start --project MyProject --limit 20
+```
+
+## Supported languages and extraction
+
+The indexer dispatches by file extension through a parser registry; all
+languages produce the same `ParsedFile`/symbol/import/call records and share the
+same SHA-256 freshness model. The schema remains compatible with version 3.
+
+- **Python** (`*.py`, `*.pyw`): stdlib `ast` extraction. Existing behavior for
+  functions, classes, methods, imports, simple/member calls, docstrings, and
+  `SyntaxError` handling is unchanged.
+- **JavaScript / TypeScript** (`*.js`, `*.jsx`, `*.mjs`, `*.cjs`, `*.ts`,
+  `*.tsx`): stdlib lexical extraction for function declarations (including
+  `async`), variable/exported arrow functions and function expressions
+  (`const`/`let`/`var`, `exports.x =`, `module.exports.x =`), classes and
+  methods (including TypeScript return annotations), TypeScript interfaces and
+  type aliases, ES `import ... from` / side-effect imports / re-exports,
+  CommonJS `require(...)` (alias, destructuring, and side-effect forms), and
+  simple/member/optional-chain calls.
+- **Go** (`*.go`): stdlib lexical extraction for `func` declarations, receiver
+  methods (`func (r *T) Name(...)`), `struct`/`interface`/alias type
+  declarations (single and grouped), single and grouped imports (including
+  aliases, dot imports, and blank imports), and simple/selector calls.
+
+JS/TS and Go extraction first masks comments and string/template/regex/raw
+literal contents while preserving character positions and newlines, so
+commented-out or string-embedded code does not create symbols, imports, or call
+sites and reported line numbers remain accurate. JS/TS relative imports resolve
+between common source extensions and directory `index.*` files; bare package
+specifiers are reported as external. Go imports resolve using the `go.mod`
+module path (or project-relative import paths when no `go.mod` exists) to a
+representative indexed non-test file in the target package directory. Build and
+vendor directories (including `node_modules`, `dist`, `build`, `.next`, and
+`vendor`) are excluded.
 
 Useful management commands:
 
@@ -127,7 +178,7 @@ your shell `PATH`/virtual environment.
 ### MCP tool permissions
 
 Every tool is authenticated and authorized by the CEA policy engine. There are
-five permissions, matching the five tools:
+five permissions shared by the read-only tools:
 
 | MCP tool | Required permission | Purpose |
 | --- | --- | --- |
@@ -136,6 +187,8 @@ five permissions, matching the five tools:
 | `search_code` | `CODE_SEARCH` | Full-text source search with snippets |
 | `search_symbols` | `SYMBOL_SEARCH` | Symbol search with docstrings |
 | `get_file_context` | `FILE_CONTEXT` | Indexed source, symbols, and imports for one file |
+| `get_file_dependencies` | `FILE_CONTEXT` | Internal/external dependencies and reverse dependents for one file |
+| `get_symbol_call_graph` | `SYMBOL_SEARCH` | Outbound/inbound call sites for a symbol |
 
 All MCP access is read-only. MCP audit events are written by the daemon via the
 `audit.record` IPC action. If the daemon or audit write is unavailable, an
@@ -147,8 +200,8 @@ response without project/path details.
 
 CEA is ProjectDNA's local authorization, redaction, and audit layer.
 
-- **Default deny**: a client with no matching grant is denied on all five
-  tools. Grants must match the permission and all configured constraints:
+- **Default deny**: a client with no matching grant is denied on all
+  MCP tools. Grants must match the permission and all configured constraints:
   project, relative path glob, exact destination, expiry, and valid redaction
   policy. Denials report stable reasons such as `no_matching_grant`,
   `project_not_permitted`, `path_restriction_violation`,
@@ -187,8 +240,40 @@ CEA is ProjectDNA's local authorization, redaction, and audit layer.
   (authorization succeeded) with `redacted_count > 0`. Inspect events with
   `dna audit` or daemon IPC `audit.list`.
 
+## Local administration dashboard
+
+ProjectDNA ships a stdlib-only local dashboard for inspecting projects,
+clients, grants, and audit history and for managing clients and grants without
+opening a writable SQLite connection from the web layer:
+
+```powershell
+dna dashboard
+dna dashboard --port 8765 --no-browser
+```
+
+- The server binds strictly to `127.0.0.1`; non-loopback `--host` values are
+  rejected with a clear error. `--port 0` selects an ephemeral port.
+- Read endpoints (`/api/overview`, `/api/projects`, `/api/clients`,
+  `/api/grants`, `/api/audit`) use strict read-only SQLite connections and
+  never expose `token_hash` or plaintext client tokens. Audit queries default
+  to 50 newest events, are capped at 500, and support `?client_id=`.
+- Mutations (`POST /api/clients`, `/api/clients/<id>/revoke`, `/api/grants`,
+  `/api/grants/<id>/revoke`) go exclusively through the background service IPC
+  (`ensure_service_running()` + `send_ipc_request()`). One-time client tokens
+  are returned only by client creation.
+- Every mutating request must present the per-server random CSRF token in the
+  `X-ProjectDNA-CSRF` header. The served single-page UI is fully offline (no
+  CDN assets), renders dynamic values with `textContent`, and the server
+  validates the loopback `Host` header and sends restrictive CSP/security
+  headers.
+
 ## Known limitations
 
+- **Dashboard trust boundary**: the dashboard binds only to loopback and uses
+  CSRF protection, but it does not add OS-level user authentication. Any local
+  process or browser page able to reach the loopback port under the same OS
+  user account is inside the trust boundary; use OS account isolation and keep
+  the port local.
 - **External provider handling**: CEA only controls what ProjectDNA returns.
   Once data leaves ProjectDNA (for example, in an MCP response to an LLM or
   external agent), ProjectDNA has no control over provider logging, retention,
@@ -222,6 +307,29 @@ CEA is ProjectDNA's local authorization, redaction, and audit layer.
   disallowed index entries. If the requested limit is not filled before the
   ceiling, results are returned with `truncated: true`; matching entries beyond
   the ceiling are not returned. Work is deliberately bounded.
+- **Static dependency/call extraction (Python)**: imports are resolved lexically
+  from project-relative module paths (including relative imports), without
+  executing Python or resolving aliases/re-exports/dynamic imports. Calls are
+  extracted from direct `name(...)` and dotted `obj.method(...)` AST forms;
+  dynamically constructed calls and calls through arbitrary expressions are not
+  recorded.
+- **Lexical JS/TS and Go extraction is not a full parser**: JS/TS and Go use
+  conservative stdlib regex extraction over masked source, not tree-sitter or a
+  compiler front end. This intentionally avoids native/npm dependencies at the
+  cost of edge cases: template-literal `${...}` expressions are masked rather
+  than scanned; JSX/TSX text containing quotes or complex nested expressions can
+  confuse lexical masking; regex-vs-division detection is heuristic; TypeScript
+  path aliases, decorators with call syntax, re-export/alias resolution, and
+  class-field arrow property assignments are not modeled; JS/TS docstrings are
+  not extracted. For Go, declarations are recognized at line starts, generic
+  type parameters are not resolved, build tags are ignored, calls inside
+  function literals are attributed to the enclosing declared function, and
+  docstrings are not extracted. JS/TS bare package imports are always external;
+  Go package imports map to one representative file, so dependencies are
+  package-level rather than per-symbol. Comments and literals are masked before
+  extraction, but unusual syntax can still produce false positives/negatives.
+  Use the extracted graph as a local navigation aid rather than a complete
+  type-aware analysis.
 - **Windows symlink test skips without privilege**: filesystem boundary tests
   that create real symlinks are skipped on Windows when the process lacks
   symlink privilege (for example, without Developer Mode or admin rights).
