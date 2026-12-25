@@ -4,10 +4,11 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.panel import Panel
 
@@ -18,7 +19,15 @@ from projectdna.db.schema import SchemaVersionError
 from projectdna.indexer.exclusions import is_indexed_entry_allowed
 from projectdna.indexer.parser import compute_file_sha256
 from projectdna.models import ProjectRecord
+from projectdna.security import (
+    DEFAULT_AUDIT_LIMIT,
+    MAX_AUDIT_LIMIT,
+    list_clients,
+    list_grants,
+    list_recent_audit_logs,
+)
 from projectdna.service.ipc import (
+    IPCRemoteError,
     send_ipc_request,
     ServiceUnavailableError,
 )
@@ -35,10 +44,34 @@ app = typer.Typer(
     add_completion=False,
 )
 service_app = typer.Typer(name="service", help="Manage ProjectDNA background service.")
+client_app = typer.Typer(name="client", help="Manage CEA client identities.")
+grant_app = typer.Typer(name="grant", help="Manage CEA client permission grants.")
 app.add_typer(service_app)
+app.add_typer(client_app)
+app.add_typer(grant_app)
 
 console = Console()
 err_console = Console(stderr=True)
+
+
+def _run_security_ipc(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Send a mutating CEA security request through the background service."""
+    try:
+        ensure_service_running()
+        return send_ipc_request(action, payload)
+    except ServiceUnavailableError as exc:
+        err_console.print(
+            f"[red]Service Error:[/red] {exc}\n"
+            "[dim]Start or restart the background service with 'dna service start' and try again.[/dim]"
+        )
+        raise typer.Exit(code=1)
+    except IPCRemoteError as exc:
+        suffix = f" ({exc.code})" if exc.code else ""
+        err_console.print(f"[red]Error:[/red] {exc.message}{suffix}")
+        raise typer.Exit(code=1)
+    except Exception as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
 
 
 def _resolve_project(conn: sqlite3.Connection, identifier: str) -> Optional[ProjectRecord]:
@@ -448,6 +481,274 @@ def remove_cmd(
         console.print(f"[dim]Original source files at '{root_path}' remain untouched.[/dim]")
     else:
         console.print("[dim]Original source files remain untouched.[/dim]")
+
+
+@client_app.command(name="add")
+def client_add_cmd(
+    name: str = typer.Argument(..., help="Name of the CEA client to register"),
+    notes: Optional[str] = typer.Option(None, "--notes", help="Optional client notes"),
+):
+    """Register a CEA client and display its one-time token."""
+    payload: Dict[str, Any] = {"name": name}
+    if notes is not None:
+        payload["notes"] = notes
+    result = _run_security_ipc("client.create", payload)
+    token = result.get("token", "")
+
+    console.print(
+        f"[bold green]Client created:[/bold green] {escape(str(result.get('name')))} "
+        f"(ID: {result.get('client_id')})"
+    )
+    console.print(
+        Panel(
+            f"[bold]{escape(str(token))}[/bold]\n\n"
+            "[yellow]Warning: this token is shown only once and cannot be recovered. "
+            "Store it securely now.[/yellow]",
+            title="One-Time Client Token",
+            expand=False,
+        )
+    )
+
+
+@client_app.command(name="list")
+def client_list_cmd():
+    """List registered CEA clients (read-only)."""
+    try:
+        conn = get_ro_connection()
+    except FileNotFoundError:
+        console.print("[dim]No ProjectDNA database found. No clients are registered.[/dim]")
+        raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    try:
+        clients = list_clients(conn)
+        if not clients:
+            console.print("[dim]No registered clients found.[/dim]")
+            raise typer.Exit(code=0)
+
+        table = Table(title="Registered Clients", show_lines=False)
+        table.add_column("ID", justify="right", style="cyan", no_wrap=True)
+        table.add_column("Name", style="bold green", overflow="fold")
+        table.add_column("Status", justify="center", no_wrap=True)
+        table.add_column("Details", style="dim", overflow="fold")
+
+        for client in clients:
+            if client.revoked_at is not None:
+                status_text = "[red]revoked[/red]"
+            elif client.enabled:
+                status_text = "[green]enabled[/green]"
+            else:
+                status_text = "[yellow]disabled[/yellow]"
+            details = [f"created: {client.created_at}"]
+            if client.revoked_at is not None:
+                details.append(f"revoked: {client.revoked_at}")
+            if client.notes:
+                details.append(f"notes: {client.notes}")
+            table.add_row(
+                str(client.id),
+                escape(client.name),
+                status_text,
+                escape("\n".join(details)),
+            )
+
+        console.print(table)
+    finally:
+        conn.close()
+
+
+@client_app.command(name="revoke")
+def client_revoke_cmd(
+    client_id: int = typer.Argument(..., help="Client ID to revoke"),
+):
+    """Revoke a CEA client via the background service."""
+    result = _run_security_ipc("client.revoke", {"client_id": client_id})
+    suffix = " (already revoked)" if result.get("already_revoked") else ""
+    console.print(
+        f"[bold green]Client revoked:[/bold green] ID {result.get('client_id')}{suffix}"
+    )
+
+
+@grant_app.command(name="add")
+def grant_add_cmd(
+    client_id: int = typer.Option(..., "--client", help="Client ID receiving the grant"),
+    permission: str = typer.Option(..., "--permission", help="Permission (e.g. CODE_SEARCH)"),
+    project: Optional[str] = typer.Option(
+        None, "--project", help="Project name, ID, or canonical root path"
+    ),
+    path_pattern: Optional[str] = typer.Option(None, "--path", help="Relative path glob pattern"),
+    destination: Optional[str] = typer.Option(None, "--destination", help="Exact destination"),
+    redaction: str = typer.Option(
+        "block", "--redaction", help="Secret handling policy: block, redact, or allow"
+    ),
+    expires_at: Optional[str] = typer.Option(
+        None, "--expires", help="Optional ISO 8601 expiry timestamp"
+    ),
+):
+    """Create a permission grant for a CEA client via the background service."""
+    payload: Dict[str, Any] = {
+        "client_id": client_id,
+        "permission": permission,
+        "redaction_policy": redaction,
+    }
+    if project is not None:
+        payload["project"] = project
+    if path_pattern is not None:
+        payload["path_pattern"] = path_pattern
+    if destination is not None:
+        payload["destination"] = destination
+    if expires_at is not None:
+        payload["expires_at"] = expires_at
+
+    result = _run_security_ipc("grant.create", payload)
+    console.print(f"[bold green]Grant created:[/bold green] ID {result.get('id')}")
+    console.print(f"  Client:      {result.get('client_id')}")
+    console.print(f"  Permission:  {escape(str(result.get('permission')))}")
+    project_display = (
+        str(result.get("project_id")) if result.get("project_id") is not None else "any"
+    )
+    console.print(f"  Project:     {project_display}")
+    console.print(
+        f"  Path:        {escape(str(result.get('path_pattern') or '(unrestricted)'))}"
+    )
+    console.print(
+        f"  Destination: {escape(str(result.get('destination') or '(none)'))}"
+    )
+    console.print(f"  Redaction:   {escape(str(result.get('redaction_policy')))}")
+    console.print(f"  Expires:     {escape(str(result.get('expires_at') or 'never'))}")
+
+
+@grant_app.command(name="list")
+def grant_list_cmd(
+    client_id: Optional[int] = typer.Option(None, "--client", help="Filter grants by client ID"),
+):
+    """List CEA grants (read-only)."""
+    if client_id is not None and client_id <= 0:
+        err_console.print("[red]Error:[/red] --client must be a positive integer.")
+        raise typer.Exit(code=1)
+    try:
+        conn = get_ro_connection()
+    except FileNotFoundError:
+        console.print("[dim]No ProjectDNA database found. No grants are configured.[/dim]")
+        raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    try:
+        grants = list_grants(conn, client_id=client_id)
+        if not grants:
+            console.print("[dim]No grants found.[/dim]")
+            raise typer.Exit(code=0)
+
+        table = Table(title="CEA Grants", show_lines=False)
+        table.add_column("ID", justify="right", style="cyan", no_wrap=True)
+        table.add_column("Client", justify="right", style="cyan", no_wrap=True)
+        table.add_column("Permission", style="bold green", no_wrap=True)
+        table.add_column("Details", style="dim", overflow="fold")
+        table.add_column("Status", justify="center", no_wrap=True)
+
+        for grant in grants:
+            if grant.revoked_at is not None:
+                status_text = "[red]revoked[/red]"
+            else:
+                status_text = "[green]active[/green]"
+            details = [
+                f"project: {grant.project_id if grant.project_id is not None else 'any'}",
+                f"path: {grant.path_pattern if grant.path_pattern is not None else '(unrestricted)'}",
+                f"destination: {grant.destination if grant.destination is not None else '(none)'}",
+                f"redaction: {grant.redaction_policy}",
+                f"expires: {grant.expires_at if grant.expires_at is not None else 'never'}",
+            ]
+            table.add_row(
+                str(grant.id),
+                str(grant.client_id),
+                escape(grant.permission),
+                escape("\n".join(details)),
+                status_text,
+            )
+
+        console.print(table)
+    finally:
+        conn.close()
+
+
+@grant_app.command(name="revoke")
+def grant_revoke_cmd(
+    grant_id: int = typer.Argument(..., help="Grant ID to revoke"),
+):
+    """Revoke a CEA grant via the background service."""
+    result = _run_security_ipc("grant.revoke", {"grant_id": grant_id})
+    suffix = " (already revoked)" if result.get("already_revoked") else ""
+    console.print(
+        f"[bold green]Grant revoked:[/bold green] ID {result.get('grant_id')}{suffix}"
+    )
+
+
+@app.command(name="audit")
+def audit_cmd(
+    client_id: Optional[int] = typer.Option(None, "--client", help="Filter audit events by client ID"),
+    limit: int = typer.Option(
+        DEFAULT_AUDIT_LIMIT,
+        "--limit",
+        "-n",
+        help=f"Maximum number of recent events to show (max {MAX_AUDIT_LIMIT})",
+    ),
+):
+    """Show recent CEA authorization audit events (read-only)."""
+    if limit <= 0:
+        err_console.print("[red]Error:[/red] --limit must be a positive integer.")
+        raise typer.Exit(code=1)
+    if client_id is not None and client_id <= 0:
+        err_console.print("[red]Error:[/red] --client must be a positive integer.")
+        raise typer.Exit(code=1)
+
+    try:
+        conn = get_ro_connection()
+    except FileNotFoundError:
+        console.print("[dim]No ProjectDNA database found. No audit events are recorded.[/dim]")
+        raise typer.Exit(code=0)
+    except SchemaVersionError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    try:
+        logs = list_recent_audit_logs(conn, client_id=client_id, limit=limit)
+        if not logs:
+            console.print("[dim]No audit events found.[/dim]")
+            raise typer.Exit(code=0)
+
+        table = Table(title=f"CEA Audit Log (latest {len(logs)})", show_lines=False)
+        table.add_column("ID", justify="right", style="cyan", no_wrap=True)
+        table.add_column("Client", justify="right", no_wrap=True)
+        table.add_column("Decision", justify="center", no_wrap=True)
+        table.add_column("Details", overflow="fold")
+
+        for log in logs:
+            if log.decision == "allow":
+                decision_text = "[green]allow[/green]"
+            else:
+                decision_text = "[red]deny[/red]"
+            details = [
+                f"time: {log.timestamp}",
+                f"action: {log.action}",
+                f"reason: {log.reason}",
+                f"project: {log.project_id if log.project_id is not None else '-'}",
+                f"path: {log.target_path if log.target_path is not None else '-'}",
+                f"destination: {log.destination if log.destination is not None else '-'}",
+                f"redacted: {log.redacted_count}",
+            ]
+            table.add_row(
+                str(log.id),
+                str(log.client_id) if log.client_id is not None else "-",
+                decision_text,
+                escape("\n".join(details)),
+            )
+
+        console.print(table)
+    finally:
+        conn.close()
 
 
 @service_app.command(name="status")

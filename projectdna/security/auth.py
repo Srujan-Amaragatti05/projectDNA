@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import hashlib
 import secrets
 import sqlite3
-from typing import Optional
+from typing import List, Optional
 
 _TOKEN_HASH_PREFIX = "sha256$"
 _GENERATED_TOKEN_BYTES = 32
@@ -103,6 +103,18 @@ def get_client(conn: sqlite3.Connection, client_id: int) -> Optional[ClientIdent
         (client_id,),
     ).fetchone()
     return _row_to_client(row) if row is not None else None
+
+
+def list_clients(conn: sqlite3.Connection) -> List[ClientIdentity]:
+    """List registered clients without exposing token hashes."""
+    rows = conn.execute(
+        """
+        SELECT id, name, enabled, created_at, revoked_at, notes
+        FROM clients
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    return [_row_to_client(row) for row in rows]
 
 
 def find_client_by_token(

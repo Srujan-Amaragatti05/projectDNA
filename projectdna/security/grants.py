@@ -135,6 +135,34 @@ def get_grant(conn: sqlite3.Connection, grant_id: int) -> Optional[GrantRecord]:
     return _row_to_grant(row) if row is not None else None
 
 
+def list_grants(
+    conn: sqlite3.Connection,
+    client_id: Optional[int] = None,
+) -> List[GrantRecord]:
+    """List all grants, optionally filtered to one client."""
+    query = """
+        SELECT
+            id,
+            client_id,
+            project_id,
+            permission,
+            path_pattern,
+            destination,
+            redaction_policy,
+            expires_at,
+            created_at,
+            revoked_at
+        FROM grants
+    """
+    params = []
+    if client_id is not None:
+        query += " WHERE client_id = ?"
+        params.append(client_id)
+    query += " ORDER BY id ASC"
+    rows = conn.execute(query, tuple(params)).fetchall()
+    return [_row_to_grant(row) for row in rows]
+
+
 def list_grants_for_client_permission(
     conn: sqlite3.Connection,
     client_id: int,
