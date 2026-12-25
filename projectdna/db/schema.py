@@ -8,7 +8,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 # atomic with transactions, requires no extra table, and is readable without
 # creating schema objects. Version 0 denotes an unversioned/fresh Phase 0 database.
 SCHEMA_VERSION_UNVERSIONED = 0
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 SCHEMA_STATEMENTS = [
     """
@@ -89,6 +89,75 @@ SCHEMA_STATEMENTS = [
     """,
 ]
 
+# Version 2 introduces the CEA core-security tables. These statements run in the
+# version 2 migration so existing v1 data is preserved and upgraded transactionally.
+CEA_SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS clients (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        revoked_at TIMESTAMP,
+        notes TEXT
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+        permission TEXT NOT NULL CHECK (
+            permission IN (
+                'PROJECT_DISCOVERY',
+                'PROJECT_STATUS',
+                'CODE_SEARCH',
+                'SYMBOL_SEARCH',
+                'FILE_CONTEXT'
+            )
+        ),
+        path_pattern TEXT,
+        destination TEXT,
+        redaction_policy TEXT NOT NULL DEFAULT 'block' CHECK (
+            redaction_policy IN ('block', 'redact', 'allow')
+        ),
+        expires_at TIMESTAMP,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        revoked_at TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        client_id INTEGER,
+        action TEXT NOT NULL,
+        project_id INTEGER,
+        target_path TEXT,
+        decision TEXT NOT NULL CHECK (decision IN ('allow', 'deny')),
+        reason TEXT NOT NULL,
+        redacted_count INTEGER NOT NULL DEFAULT 0 CHECK (redacted_count >= 0),
+        destination TEXT
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_clients_enabled ON clients(enabled);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_grants_client_permission ON grants(client_id, permission);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_grants_client ON grants(client_id);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_client_id ON audit_logs(client_id);
+    """,
+]
+
 
 class SchemaVersionError(Exception):
     """Raised when a database schema version is invalid or incompatible."""
@@ -117,6 +186,12 @@ def _migration_001_initial_schema(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migration_002_cea_core_security(conn: sqlite3.Connection) -> None:
+    """Create CEA client, grant, and audit-log tables without touching v1 data."""
+    for statement in CEA_SCHEMA_STATEMENTS:
+        conn.execute(statement)
+
+
 # Ordered registry of schema migrations. Each migration must bump version by one
 # and must execute only inside the transaction opened by init_schema().
 MIGRATIONS: Tuple[Migration, ...] = (
@@ -124,6 +199,11 @@ MIGRATIONS: Tuple[Migration, ...] = (
         version=1,
         description="Initial ProjectDNA schema",
         apply=_migration_001_initial_schema,
+    ),
+    Migration(
+        version=2,
+        description="CEA core security tables",
+        apply=_migration_002_cea_core_security,
     ),
 )
 
@@ -221,10 +301,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
     Initialize or migrate the database schema to CURRENT_SCHEMA_VERSION.
 
     Must only be called by the background service writer or explicit writable
-    database initialization. Fresh and pre-versioned (version 0) databases run
-    the initial migration; databases already at CURRENT_SCHEMA_VERSION are a
-    no-op. Future schemas fail closed without modification. All pending
-    migrations and the version stamp commit atomically, or roll back together.
+    database initialization. Fresh and older-version databases run all pending
+    migrations; databases already at CURRENT_SCHEMA_VERSION are a no-op. Future
+    schemas fail closed without modification. All pending migrations and the
+    version stamp commit atomically, or roll back together.
     """
     version = validate_writer_schema_version(conn)
     if version == CURRENT_SCHEMA_VERSION:

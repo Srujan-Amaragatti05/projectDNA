@@ -1,0 +1,61 @@
+"""Core CEA security engine: client auth, policy evaluation, redaction, and audit logging."""
+
+from projectdna.security.audit import AuditLogRecord, list_audit_logs, record_audit_log
+from projectdna.security.auth import (
+    ClientAuthError,
+    ClientIdentity,
+    ClientRegistration,
+    ClientRevokedError,
+    InvalidClientTokenError,
+    authenticate_client,
+    create_client,
+    find_client_by_token,
+    get_client,
+    hash_client_token,
+    revoke_client,
+)
+from projectdna.security.grants import (
+    GrantRecord,
+    create_grant,
+    get_grant,
+    list_grants_for_client_permission,
+    revoke_grant,
+)
+from projectdna.security.permissions import Permission, RedactionPolicy
+from projectdna.security.policy import AuthorizationDecision, evaluate_policy
+from projectdna.security.redaction import (
+    RedactionResult,
+    SecretDetection,
+    apply_redaction,
+    detect_secrets,
+)
+
+__all__ = [
+    "AuditLogRecord",
+    "AuthorizationDecision",
+    "ClientAuthError",
+    "ClientIdentity",
+    "ClientRegistration",
+    "ClientRevokedError",
+    "GrantRecord",
+    "InvalidClientTokenError",
+    "Permission",
+    "RedactionPolicy",
+    "RedactionResult",
+    "SecretDetection",
+    "apply_redaction",
+    "authenticate_client",
+    "create_client",
+    "create_grant",
+    "detect_secrets",
+    "evaluate_policy",
+    "find_client_by_token",
+    "get_client",
+    "get_grant",
+    "hash_client_token",
+    "list_audit_logs",
+    "list_grants_for_client_permission",
+    "record_audit_log",
+    "revoke_client",
+    "revoke_grant",
+]
