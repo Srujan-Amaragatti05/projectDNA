@@ -49,6 +49,15 @@ class IPCClientError(Exception):
         self.code = code
 
 
+class IPCRemoteError(RuntimeError):
+    """Structured error returned by the service for a failed IPC request."""
+
+    def __init__(self, message: str, code: Optional[str] = None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
 class ServiceStateSecurityError(RuntimeError):
     """Raised when secure ACL/permission enforcement on service.json fails."""
     pass
@@ -385,7 +394,7 @@ def send_ipc_request(
         code = response.get("code")
         if code == "AUTH_FAILED":
             raise IPCAuthenticationError(f"Authentication rejected by service: {err_msg}")
-        raise RuntimeError(err_msg)
+        raise IPCRemoteError(err_msg, code=code if isinstance(code, str) else None)
 
     return response.get("data", {})
 

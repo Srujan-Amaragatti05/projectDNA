@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 
@@ -22,6 +23,27 @@ from projectdna.db.repository import ProjectRepository, IndexRepository, normali
 from projectdna.db.schema import init_schema
 from projectdna.indexer.pipeline import IndexingPipeline
 from projectdna.models import ProjectRecord
+from projectdna.security import (
+    DEFAULT_AUDIT_LIMIT,
+    MAX_AUDIT_LIMIT,
+    AuditLogRecord,
+    ClientIdentity,
+    GrantRecord,
+    create_client,
+    create_grant,
+    get_client,
+    get_grant,
+    list_clients,
+    list_grants,
+    list_recent_audit_logs,
+    record_audit_log,
+    revoke_client,
+    revoke_grant,
+)
+from projectdna.security.permissions import (
+    parse_permission,
+    parse_redaction_policy,
+)
 from projectdna.service.ipc import (
     IPCClientError,
     IPCServer,
@@ -29,6 +51,172 @@ from projectdna.service.ipc import (
     write_service_state,
 )
 from projectdna.service.watcher import ProjectWatcherManager
+
+
+def _parse_positive_int(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise IPCClientError(
+            f"'{field_name}' must be a positive integer.", code="BAD_REQUEST"
+        )
+    return value
+
+
+def _optional_positive_int(payload: Dict[str, Any], field_name: str) -> Optional[int]:
+    value = payload.get(field_name)
+    if value is None:
+        return None
+    return _parse_positive_int(value, field_name=field_name)
+
+
+def _optional_nonempty_string(payload: Dict[str, Any], field_name: str) -> Optional[str]:
+    value = payload.get(field_name)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise IPCClientError(
+            f"'{field_name}' must be a non-empty string when provided.",
+            code="BAD_REQUEST",
+        )
+    return value.strip()
+
+
+def _optional_text(payload: Dict[str, Any], field_name: str) -> Optional[str]:
+    value = payload.get(field_name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise IPCClientError(
+            f"'{field_name}' must be a string when provided.",
+            code="BAD_REQUEST",
+        )
+    stripped = value.strip()
+    return stripped or None
+
+
+def _validate_iso_expiry(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise IPCClientError(
+            "'expires_at' must be an ISO 8601 timestamp string when provided.",
+            code="BAD_REQUEST",
+        )
+    raw = value.strip()
+    candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        datetime.fromisoformat(candidate)
+    except ValueError:
+        raise IPCClientError(
+            "'expires_at' must be a valid ISO 8601 timestamp.",
+            code="BAD_REQUEST",
+        ) from None
+    return raw
+
+
+def _serialize_client(client: ClientIdentity) -> Dict[str, Any]:
+    if client.revoked_at is not None:
+        status = "revoked"
+    elif client.enabled:
+        status = "enabled"
+    else:
+        status = "disabled"
+    return {
+        "id": client.id,
+        "name": client.name,
+        "enabled": client.enabled,
+        "status": status,
+        "created_at": client.created_at,
+        "revoked_at": client.revoked_at,
+        "notes": client.notes,
+    }
+
+
+def _serialize_grant(grant: GrantRecord) -> Dict[str, Any]:
+    return {
+        "id": grant.id,
+        "client_id": grant.client_id,
+        "project_id": grant.project_id,
+        "permission": grant.permission,
+        "path_pattern": grant.path_pattern,
+        "destination": grant.destination,
+        "redaction_policy": grant.redaction_policy,
+        "expires_at": grant.expires_at,
+        "created_at": grant.created_at,
+        "revoked_at": grant.revoked_at,
+        "status": "revoked" if grant.revoked_at is not None else "active",
+    }
+
+
+def _serialize_audit(record: AuditLogRecord) -> Dict[str, Any]:
+    return {
+        "id": record.id,
+        "timestamp": record.timestamp,
+        "client_id": record.client_id,
+        "action": record.action,
+        "project_id": record.project_id,
+        "target_path": record.target_path,
+        "decision": record.decision,
+        "reason": record.reason,
+        "redacted_count": record.redacted_count,
+        "destination": record.destination,
+    }
+
+
+def _resolve_grant_project(
+    conn: sqlite3.Connection, payload: Dict[str, Any]
+) -> Optional[int]:
+    supplied = [
+        key
+        for key in ("project_id", "project_name", "project")
+        if payload.get(key) is not None
+    ]
+    if len(supplied) > 1:
+        raise IPCClientError(
+            "Specify only one of 'project_id', 'project_name', or 'project'.",
+            code="BAD_REQUEST",
+        )
+    if not supplied:
+        return None
+
+    key = supplied[0]
+    value = payload.get(key)
+    if key == "project_id":
+        project_id = _parse_positive_int(value, field_name="project_id")
+        if ProjectRepository.get_project_by_id(conn, project_id) is None:
+            raise IPCClientError("Project not found.", code="PROJECT_NOT_FOUND")
+        return project_id
+
+    if not isinstance(value, str) or not value.strip():
+        raise IPCClientError(
+            f"'{key}' must be a non-empty string.", code="BAD_REQUEST"
+        )
+    identifier = value.strip()
+
+    if key == "project_name":
+        matches = [
+            project
+            for project in ProjectRepository.list_projects(conn)
+            if project.name.lower() == identifier.lower()
+        ]
+        if not matches:
+            raise IPCClientError("Project not found.", code="PROJECT_NOT_FOUND")
+        if len(matches) > 1:
+            raise IPCClientError(
+                "Multiple projects match that name. Specify project ID or root path.",
+                code="AMBIGUOUS_PROJECT",
+            )
+        return matches[0].id
+
+    try:
+        project = ProjectRepository.resolve_project(conn, identifier)
+    except ValueError:
+        raise IPCClientError(
+            "Multiple projects match that name. Specify project ID or root path.",
+            code="AMBIGUOUS_PROJECT",
+        ) from None
+    if project is None:
+        raise IPCClientError("Project not found.", code="PROJECT_NOT_FOUND")
+    return project.id
 
 
 class ProjectDNAService:
@@ -140,6 +328,22 @@ class ProjectDNAService:
                 with self._worker_cv:
                     self._db_worker_count -= 1
                     self._worker_cv.notify_all()
+
+    @contextmanager
+    def _write_transaction(
+        self, conn: sqlite3.Connection
+    ) -> Generator[None, None, None]:
+        """Run one mutating service operation in an explicit atomic transaction."""
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            yield
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
 
     def stop(self, timeout: float = 2.0) -> bool:
         """
@@ -456,6 +660,235 @@ class ProjectDNAService:
                     "name": proj.name,
                     "root_path": proj.root_path,
                     "removed": success,
+                }
+
+        elif action == "client.create":
+            name = payload.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise IPCClientError(
+                    "Payload requires a non-empty 'name' string.", code="BAD_REQUEST"
+                )
+            notes = payload.get("notes")
+            if notes is not None and not isinstance(notes, str):
+                raise IPCClientError(
+                    "'notes' must be a string when provided.", code="BAD_REQUEST"
+                )
+            clean_notes = notes.strip() if isinstance(notes, str) else None
+            if not clean_notes:
+                clean_notes = None
+
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                with self._write_transaction(conn):
+                    registration = create_client(
+                        conn, name.strip(), notes=clean_notes
+                    )
+                return {
+                    "client_id": registration.client_id,
+                    "name": registration.name,
+                    "token": registration.token,
+                }
+
+        elif action == "client.list":
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                clients = list_clients(conn)
+                return {"clients": [_serialize_client(client) for client in clients]}
+
+        elif action == "client.revoke":
+            client_id = _parse_positive_int(
+                payload.get("client_id"), field_name="client_id"
+            )
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                with self._write_transaction(conn):
+                    existing = get_client(conn, client_id)
+                    if existing is None:
+                        raise IPCClientError(
+                            "Client not found.", code="CLIENT_NOT_FOUND"
+                        )
+                    already_revoked = existing.revoked_at is not None
+                    if not already_revoked:
+                        revoke_client(conn, client_id)
+                return {
+                    "client_id": client_id,
+                    "revoked": True,
+                    "status": "revoked",
+                    "already_revoked": already_revoked,
+                }
+
+        elif action == "grant.create":
+            client_id = _parse_positive_int(
+                payload.get("client_id"), field_name="client_id"
+            )
+            permission_raw = payload.get("permission")
+            if not isinstance(permission_raw, str) or not permission_raw.strip():
+                raise IPCClientError(
+                    "Payload requires a 'permission' string.", code="BAD_REQUEST"
+                )
+            try:
+                permission = parse_permission(permission_raw.strip())
+            except ValueError:
+                raise IPCClientError(
+                    "Unknown permission.", code="BAD_REQUEST"
+                ) from None
+
+            redaction_raw = payload.get("redaction_policy", "block")
+            if redaction_raw is None:
+                redaction_raw = "block"
+            if not isinstance(redaction_raw, str):
+                raise IPCClientError(
+                    "'redaction_policy' must be one of block, redact, allow.",
+                    code="BAD_REQUEST",
+                )
+            try:
+                redaction_policy = parse_redaction_policy(redaction_raw)
+            except ValueError:
+                raise IPCClientError(
+                    "Unknown redaction policy.", code="BAD_REQUEST"
+                ) from None
+
+            path_pattern = _optional_nonempty_string(payload, "path_pattern")
+            destination = _optional_nonempty_string(payload, "destination")
+            expires_at = _validate_iso_expiry(payload.get("expires_at"))
+
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                with self._write_transaction(conn):
+                    if get_client(conn, client_id) is None:
+                        raise IPCClientError(
+                            "Client not found.", code="CLIENT_NOT_FOUND"
+                        )
+                    project_id = _resolve_grant_project(conn, payload)
+                    grant = create_grant(
+                        conn,
+                        client_id=client_id,
+                        permission=permission,
+                        project_id=project_id,
+                        path_pattern=path_pattern,
+                        destination=destination,
+                        redaction_policy=redaction_policy,
+                        expires_at=expires_at,
+                    )
+                return _serialize_grant(grant)
+
+        elif action == "grant.list":
+            client_id = _optional_positive_int(payload, "client_id")
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                if client_id is not None and get_client(conn, client_id) is None:
+                    raise IPCClientError(
+                        "Client not found.", code="CLIENT_NOT_FOUND"
+                    )
+                grants = list_grants(conn, client_id=client_id)
+                return {"grants": [_serialize_grant(grant) for grant in grants]}
+
+        elif action == "grant.revoke":
+            grant_id = _parse_positive_int(
+                payload.get("grant_id"), field_name="grant_id"
+            )
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                with self._write_transaction(conn):
+                    existing = get_grant(conn, grant_id)
+                    if existing is None:
+                        raise IPCClientError(
+                            "Grant not found.", code="GRANT_NOT_FOUND"
+                        )
+                    already_revoked = existing.revoked_at is not None
+                    if not already_revoked:
+                        revoke_grant(conn, grant_id)
+                return {
+                    "grant_id": grant_id,
+                    "revoked": True,
+                    "status": "revoked",
+                    "already_revoked": already_revoked,
+                }
+
+        elif action == "audit.record":
+            client_id = _optional_positive_int(payload, "client_id")
+            action_raw = payload.get("action")
+            if not isinstance(action_raw, str) or not action_raw.strip():
+                raise IPCClientError(
+                    "Payload requires an 'action' string.", code="BAD_REQUEST"
+                )
+            try:
+                audit_permission = parse_permission(action_raw.strip())
+            except ValueError:
+                raise IPCClientError("Unknown audit action.", code="BAD_REQUEST") from None
+
+            allowed = payload.get("allowed")
+            if not isinstance(allowed, bool):
+                raise IPCClientError(
+                    "'allowed' must be a boolean.", code="BAD_REQUEST"
+                )
+            reason = payload.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise IPCClientError(
+                    "Payload requires a 'reason' string.", code="BAD_REQUEST"
+                )
+            project_id = _optional_positive_int(payload, "project_id")
+            target_path = _optional_text(payload, "target_path")
+            destination = _optional_text(payload, "destination")
+            redacted_count = payload.get("redacted_count", 0)
+            if redacted_count is None:
+                redacted_count = 0
+            if (
+                isinstance(redacted_count, bool)
+                or not isinstance(redacted_count, int)
+                or redacted_count < 0
+            ):
+                raise IPCClientError(
+                    "'redacted_count' must be a non-negative integer.",
+                    code="BAD_REQUEST",
+                )
+
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                with self._write_transaction(conn):
+                    if client_id is not None and get_client(conn, client_id) is None:
+                        raise IPCClientError(
+                            "Client not found.", code="CLIENT_NOT_FOUND"
+                        )
+                    audit_id = record_audit_log(
+                        conn,
+                        client_id=client_id,
+                        action=audit_permission.value,
+                        allowed=allowed,
+                        reason=reason.strip(),
+                        project_id=project_id,
+                        target_path=target_path,
+                        redacted_count=redacted_count,
+                        destination=destination,
+                    )
+                return {"audit_id": audit_id, "recorded": True}
+
+        elif action == "audit.list":
+            client_id = _optional_positive_int(payload, "client_id")
+            limit = payload.get("limit", DEFAULT_AUDIT_LIMIT)
+            if limit is None:
+                limit = DEFAULT_AUDIT_LIMIT
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                raise IPCClientError(
+                    "'limit' must be a positive integer.", code="BAD_REQUEST"
+                )
+            bounded_limit = min(limit, MAX_AUDIT_LIMIT)
+            with self._db_worker() as conn:
+                if not conn:
+                    raise RuntimeError("Database connection not available.")
+                records = list_recent_audit_logs(
+                    conn, client_id=client_id, limit=bounded_limit
+                )
+                return {
+                    "audit_logs": [_serialize_audit(record) for record in records],
+                    "limit": bounded_limit,
                 }
 
         elif action == "status":

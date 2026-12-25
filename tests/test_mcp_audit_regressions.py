@@ -14,8 +14,12 @@ from projectdna.db.repository import ProjectRepository, IndexRepository
 from projectdna.db.schema import init_schema
 from projectdna.indexer.pipeline import IndexingPipeline
 from projectdna.mcp.server import create_mcp_server, _verify_result_freshness
+from projectdna.security import Permission, create_client, create_grant
+from projectdna.service.daemon import ProjectDNAService
 
 import json
+
+MCP_AUDIT_TEST_TOKEN = "mcp-audit-regressions-token"
 
 
 # ---------------------------------------------------------------------------
@@ -24,7 +28,7 @@ import json
 
 @pytest.fixture
 def test_env(tmp_path: Path, monkeypatch):
-    """Isolated data directory and a registered+indexed sample project."""
+    """Isolated data directory, registered project, authorized client, and service."""
     data_dir = tmp_path / "mcp_audit_data"
     monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(data_dir))
 
@@ -43,14 +47,23 @@ def test_env(tmp_path: Path, monkeypatch):
     init_schema(conn)
     proj = ProjectRepository.create_project(conn, "AuditProject", proj_dir.as_posix())
     IndexingPipeline.index_project(conn, proj.id, proj_dir)
+    client = create_client(conn, "mcp-audit-regressions-client", token=MCP_AUDIT_TEST_TOKEN)
+    for permission in Permission:
+        create_grant(conn, client_id=client.client_id, permission=permission)
     conn.close()
 
-    return {
-        "data_dir": data_dir,
-        "proj_dir": proj_dir,
-        "proj_id": proj.id,
-        "app_py": app_py,
-    }
+    monkeypatch.setenv("PROJECTDNA_CLIENT_TOKEN", MCP_AUDIT_TEST_TOKEN)
+    service = ProjectDNAService(data_dir=data_dir)
+    service.start(reconcile_on_start=False)
+    try:
+        yield {
+            "data_dir": data_dir,
+            "proj_dir": proj_dir,
+            "proj_id": proj.id,
+            "app_py": app_py,
+        }
+    finally:
+        service.stop()
 
 
 def _extract(result) -> dict:
@@ -252,6 +265,8 @@ async def test_mcp_database_error_returns_structured_response(test_env):
     class BrokenConn:
         def cursor(self):
             return BrokenCursor()
+        def execute(self, *a, **kw):
+            raise sqlite3.DatabaseError("simulated corruption")
         def close(self):
             pass
         def __enter__(self):
