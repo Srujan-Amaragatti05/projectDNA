@@ -8,6 +8,7 @@ from projectdna.indexer.exclusions import (
     is_directory_excluded,
     is_indexable_python_file,
     is_path_excluded,
+    resolve_within_root,
 )
 from projectdna.indexer.parser import compute_file_sha256
 from projectdna.models import FileRecord, ScanChangeSet
@@ -44,9 +45,15 @@ class DirectoryScanner:
 
             for fname in filenames:
                 file_path = Path(dirpath) / fname
-                if is_indexable_python_file(file_path, root_path=root):
+                try:
+                    # Reject symlinks/entries whose resolved target escapes the project root.
+                    resolve_within_root(file_path, root)
+                    if not is_indexable_python_file(file_path, root_path=root):
+                        continue
                     rel_p = file_path.relative_to(root).as_posix()
-                    found_files[rel_p] = file_path
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                found_files[rel_p] = file_path
 
         return found_files
 

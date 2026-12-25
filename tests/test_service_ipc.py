@@ -1,8 +1,13 @@
 """Unit and integration tests for localhost TCP IPC server and client."""
 
 import json
+import os
 import socket
+import subprocess
+import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import pytest
 
@@ -16,7 +21,9 @@ from projectdna.service.ipc import (
     IPCAuthenticationError,
     IPCProtocolError,
     MAX_PAYLOAD_SIZE,
+    is_writer_lock_held,
 )
+from projectdna.db.migration import FileLock
 
 
 def test_ipc_roundtrip(monkeypatch, tmp_path: Path):
@@ -170,3 +177,174 @@ def test_service_state_atomic_write_and_read(monkeypatch, tmp_path: Path):
 
     remove_service_state()
     assert not state_file.exists()
+
+
+def test_ipc_request_total_deadline_is_monotonic(monkeypatch, tmp_path: Path):
+    """Trickled bytes must not extend the total per-request deadline."""
+    monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(tmp_path))
+
+    server = IPCServer(
+        handler=lambda a, p: {"ok": True},
+        request_timeout=0.35,
+        shutdown_timeout=2.0,
+    )
+    server.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(2.0)
+        sock.connect((server.host, server.port))
+        stop_trickle = threading.Event()
+
+        def _trickle():
+            for _ in range(20):
+                if stop_trickle.wait(0.08):
+                    break
+                try:
+                    sock.sendall(b"x")
+                except OSError:
+                    break
+
+        sock.sendall(b"{")
+        trickle_thread = threading.Thread(target=_trickle)
+        start = time.monotonic()
+        trickle_thread.start()
+        try:
+            data = sock.recv(4096)
+        except socket.timeout:
+            data = b"<client-timeout>"
+        elapsed = time.monotonic() - start
+        stop_trickle.set()
+        trickle_thread.join(timeout=2.0)
+
+        # Total deadline is 0.35s; trickling lasts ~1.6s, so the server must have
+        # rejected/closed well before trickling would finish.
+        assert elapsed < 0.9, f"server waited {elapsed:.2f}s despite total request deadline"
+        assert data == b"" or b"REQUEST_TIMEOUT" in data, data
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        assert server.stop(timeout=2.0) is True
+
+
+# ---------------------------------------------------------------------------
+# Finding C: writer-lock correctness
+# ---------------------------------------------------------------------------
+
+def _hold_lock_in_subprocess(lock_path: str, ready: str, hold_seconds: float) -> None:
+    """Child entry point: acquire writer.lock, signal ready, then hold it."""
+    import time as _time
+    from projectdna.db.migration import FileLock
+
+    fl = FileLock(Path(lock_path), timeout=5.0)
+    fl.acquire()
+    try:
+        Path(ready).write_text("ready", encoding="utf-8")
+        _time.sleep(hold_seconds)
+    finally:
+        fl.release()
+
+
+def test_writer_lock_empty_locked_file_detection(tmp_path: Path):
+    """An empty writer.lock that is currently locked must be detected as held."""
+    lock_path = tmp_path / "writer.lock"
+    lock_path.write_bytes(b"")
+
+    fl = FileLock(lock_path, timeout=1.0)
+    fl.acquire()
+    try:
+        assert is_writer_lock_held(lock_path) is True, "locked empty file must probe as held"
+    finally:
+        fl.release()
+
+    assert is_writer_lock_held(lock_path) is False, "unlocked empty file must probe as not held"
+
+
+def test_writer_lock_cross_process_detection(tmp_path: Path, monkeypatch):
+    """A lock held by another process must be detected cross-process."""
+    monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(tmp_path))
+    lock_path = tmp_path / "writer.lock"
+    lock_path.write_bytes(b"")
+    ready = tmp_path / "child_ready.txt"
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", f"import sys; sys.path.insert(0, r'{os.getcwd()}'); " +
+         f"from tests.test_service_ipc import _hold_lock_in_subprocess; " +
+         f"_hold_lock_in_subprocess(r'{lock_path}', r'{ready}', 2.0)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 5.0
+        while not ready.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert ready.exists(), "child did not acquire the lock in time"
+        assert is_writer_lock_held(lock_path) is True, "cross-process held lock must probe as held"
+    finally:
+        proc.wait(timeout=5)
+
+
+def test_writer_lock_concurrent_probes(tmp_path: Path):
+    """Concurrent non-blocking probes must not observe each other's probe lock."""
+    lock_path = tmp_path / "writer.lock"
+    lock_path.write_bytes(b"")
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        results = list(executor.map(lambda _: is_writer_lock_held(lock_path), range(200)))
+
+    # No process holds the lock, so every probe must report not-held.
+    assert all(r is False for r in results), results
+
+
+def test_writer_lock_missing_lockfile(tmp_path: Path):
+    """A missing lockfile probes as not-held and is not created by the probe."""
+    monkeypatch_dir = tmp_path
+    lock_path = monkeypatch_dir / "writer.lock"
+    assert not lock_path.exists()
+
+    assert is_writer_lock_held(lock_path) is False
+    assert not lock_path.exists(), "read-only probe must not create the lockfile"
+
+    # Using the default configured path also must not create a file.
+    default_path = Path("nonexistent_writer.lock_probe")
+    assert is_writer_lock_held(default_path) is False
+    assert not default_path.exists()
+
+
+def test_writer_lock_custom_data_dir_default_path(tmp_path: Path, monkeypatch):
+    """Default probe path follows PROJECTDNA_DATA_DIR and stays read-only."""
+    custom = tmp_path / "custom_data"
+    custom.mkdir()
+    monkeypatch.setenv("PROJECTDNA_DATA_DIR", str(custom))
+    lock_path = custom / "writer.lock"
+
+    assert is_writer_lock_held() is False
+    assert not lock_path.exists(), "probe must not create lockfile in custom data dir"
+
+    fl = FileLock(lock_path, timeout=1.0)
+    fl.acquire()
+    try:
+        assert is_writer_lock_held() is True
+    finally:
+        fl.release()
+    assert is_writer_lock_held() is False
+
+
+def test_writer_lock_pid_metadata_is_not_proof_of_ownership(tmp_path: Path):
+    """A live PID recorded in an unlocked lockfile must not count as ownership."""
+    lock_path = tmp_path / "writer.lock"
+    # Record this live process's PID in the file while no OS lock is held.
+    lock_path.write_text(f"pid={os.getpid()}\ntime=0\n", encoding="utf-8")
+    assert is_writer_lock_held(lock_path) is False
+
+    # Conversely, an empty file that is genuinely locked is detected.
+    lock_path.write_bytes(b"")
+    fl = FileLock(lock_path, timeout=1.0)
+    fl.acquire()
+    try:
+        assert is_writer_lock_held(lock_path) is True
+    finally:
+        fl.release()
+    assert is_writer_lock_held(lock_path) is False

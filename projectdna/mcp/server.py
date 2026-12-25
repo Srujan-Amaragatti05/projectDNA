@@ -12,8 +12,10 @@ from mcp.server.mcpserver import MCPServer
 from projectdna.db.connection import get_ro_connection
 from projectdna.db.repository import IndexRepository, ProjectRepository, normalize_path
 from projectdna.indexer.exclusions import (
+    is_indexed_entry_allowed,
     is_indexable_python_file,
     is_path_excluded,
+    resolve_within_root,
 )
 from projectdna.indexer.parser import compute_file_sha256
 from projectdna.models import ProjectRecord
@@ -84,7 +86,7 @@ def create_mcp_server() -> MCPServer:
                 projects = ProjectRepository.list_projects(conn)
                 return {
                     "count": len(projects),
-                    "service_running": is_service_running(),
+                    "service_running": is_service_running(cleanup_stale=False),
                     "projects": [
                         {
                             "id": p.id,
@@ -100,7 +102,7 @@ def create_mcp_server() -> MCPServer:
         except FileNotFoundError:
             return {
                 "count": 0,
-                "service_running": is_service_running(),
+                "service_running": is_service_running(cleanup_stale=False),
                 "projects": [],
                 "message": "No ProjectDNA database found. Register a project with 'dna add <path>' first.",
             }
@@ -201,8 +203,9 @@ def create_mcp_server() -> MCPServer:
                         return {"error": f"Project '{project}' not found.", "code": "PROJECT_NOT_FOUND"}
                     project_id = proj.id
 
+                truncated = False
                 try:
-                    raw_results = IndexRepository.search_code(
+                    raw_results, truncated = IndexRepository.search_code_filtered(
                         conn, query.strip(), project_id=project_id, limit=bounded_limit
                     )
                 except sqlite3.OperationalError:
@@ -213,9 +216,9 @@ def create_mcp_server() -> MCPServer:
                         if term.replace('"', "")
                     )
                     if not safe_terms:
-                        return {"query": query, "count": 0, "results": []}
+                        return {"query": query, "count": 0, "results": [], "truncated": False}
                     try:
-                        raw_results = IndexRepository.search_code(
+                        raw_results, truncated = IndexRepository.search_code_filtered(
                             conn, safe_terms, project_id=project_id, limit=bounded_limit
                         )
                     except sqlite3.OperationalError as e:
@@ -223,12 +226,11 @@ def create_mcp_server() -> MCPServer:
 
                 results = []
                 for r in raw_results:
-                    p = Path(r["abs_path"])
-                    root = Path(r.get("root_path", ""))
-                    # Accidental exposure guard: do not return excluded files
-                    if root.exists() and (
-                        is_path_excluded(p, root_path=root)
-                        or not is_indexable_python_file(p, root_path=root)
+                    # Mandatory global exclusion and root-containment check, even if root is missing.
+                    if not is_indexed_entry_allowed(
+                        r.get("abs_path"),
+                        r.get("rel_path"),
+                        r.get("root_path"),
                     ):
                         continue
 
@@ -262,6 +264,7 @@ def create_mcp_server() -> MCPServer:
                     "query": query,
                     "count": len(results),
                     "results": results,
+                    "truncated": truncated,
                 }
         except FileNotFoundError:
             return {
@@ -299,8 +302,9 @@ def create_mcp_server() -> MCPServer:
                         return {"error": f"Project '{project}' not found.", "code": "PROJECT_NOT_FOUND"}
                     project_id = proj.id
 
+                truncated = False
                 try:
-                    raw_symbols = IndexRepository.search_symbols(
+                    raw_symbols, truncated = IndexRepository.search_symbols_filtered(
                         conn, query.strip(), project_id=project_id, limit=bounded_limit
                     )
                 except sqlite3.OperationalError:
@@ -310,9 +314,9 @@ def create_mcp_server() -> MCPServer:
                         if term.replace('"', "")
                     )
                     if not safe_terms:
-                        return {"query": query, "count": 0, "symbols": []}
+                        return {"query": query, "count": 0, "symbols": [], "truncated": False}
                     try:
-                        raw_symbols = IndexRepository.search_symbols(
+                        raw_symbols, truncated = IndexRepository.search_symbols_filtered(
                             conn, safe_terms, project_id=project_id, limit=bounded_limit
                         )
                     except sqlite3.OperationalError as e:
@@ -320,12 +324,11 @@ def create_mcp_server() -> MCPServer:
 
                 symbols = []
                 for s in raw_symbols:
-                    p = Path(s["abs_path"])
-                    root = Path(s.get("root_path", ""))
-                    # Accidental exposure guard: do not return excluded files
-                    if root.exists() and (
-                        is_path_excluded(p, root_path=root)
-                        or not is_indexable_python_file(p, root_path=root)
+                    # Mandatory global exclusion and root-containment check, even if root is missing.
+                    if not is_indexed_entry_allowed(
+                        s.get("abs_path"),
+                        s.get("rel_path"),
+                        s.get("root_path"),
                     ):
                         continue
 
@@ -362,6 +365,7 @@ def create_mcp_server() -> MCPServer:
                     "query": query,
                     "count": len(symbols),
                     "symbols": symbols,
+                    "truncated": truncated,
                 }
         except FileNotFoundError:
             return {
@@ -415,37 +419,35 @@ def create_mcp_server() -> MCPServer:
 
                 project_root = Path(proj.root_path).resolve()
                 try:
-                    candidate_path = (project_root / clean_rel).resolve()
-                except Exception:
-                    return {
-                        "error": "Invalid path syntax.",
-                        "code": "PATH_TRAVERSAL",
-                    }
-
-                # Path traversal guard
-                try:
-                    verified_rel = candidate_path.relative_to(project_root)
+                    candidate_path, norm_rel_posix = resolve_within_root(clean_rel, project_root)
                 except ValueError:
                     return {
                         "error": "Path traversal detected: target path is outside project root directory.",
                         "code": "PATH_TRAVERSAL",
                     }
 
-                # Exclusion policy guard
-                if is_path_excluded(candidate_path, root_path=project_root) or not is_indexable_python_file(
-                    candidate_path, root_path=project_root
+                # Exclusion policy guard (both lexical path and resolved target)
+                if (
+                    is_path_excluded(project_root / clean_rel, root_path=project_root)
+                    or not is_indexable_python_file(project_root / clean_rel, root_path=project_root)
+                    or is_path_excluded(candidate_path, root_path=project_root)
+                    or not is_indexable_python_file(candidate_path, root_path=project_root)
                 ):
                     return {
                         "error": f"Access denied: '{clean_rel}' matches exclusion or non-indexable file rules.",
                         "code": "FILE_EXCLUDED",
                     }
 
-                norm_rel_posix = verified_rel.as_posix()
                 file_rec = IndexRepository.get_file_by_rel_path(conn, proj.id, norm_rel_posix)
                 if not file_rec:
                     return {
                         "error": f"File '{norm_rel_posix}' is not indexed in project '{proj.name}'.",
                         "code": "FILE_NOT_INDEXED",
+                    }
+                if not is_indexed_entry_allowed(file_rec.abs_path, file_rec.rel_path, proj.root_path):
+                    return {
+                        "error": f"Access denied: '{clean_rel}' matches exclusion or boundary rules.",
+                        "code": "FILE_EXCLUDED",
                     }
 
                 # Disk existence and freshness validation
