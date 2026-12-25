@@ -1046,5 +1046,62 @@ def serve_cmd():
         pass
 
 
+@app.command(name="dashboard")
+def dashboard_cmd(
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        help="Loopback host to bind (must be 127.0.0.1).",
+    ),
+    port: int = typer.Option(
+        8765,
+        "--port",
+        help="Local TCP port for the dashboard (0 selects an ephemeral port).",
+    ),
+    no_browser: bool = typer.Option(
+        False,
+        "--no-browser",
+        help="Do not open the dashboard in the default browser.",
+    ),
+):
+    """Launch the local-only administration dashboard."""
+    from projectdna.dashboard.server import DashboardServer
+
+    try:
+        server = DashboardServer(host=host, port=port)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1)
+    except OSError as exc:
+        err_console.print(
+            f"[red]Error:[/red] Could not bind dashboard on {escape(host)}:{port}: "
+            f"{escape(str(exc))}"
+        )
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[bold green]ProjectDNA dashboard running at:[/bold green] {server.url}"
+    )
+    console.print("[dim]Press Ctrl+C to stop.[/dim]")
+
+    if not no_browser:
+        try:
+            import webbrowser
+
+            webbrowser.open(server.url)
+        except Exception:
+            pass
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[dim]Shutting down dashboard...[/dim]")
+    finally:
+        try:
+            server.stop()
+        except Exception:
+            server.server_close()
+
+
 if __name__ == "__main__":
     app()

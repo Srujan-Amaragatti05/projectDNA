@@ -25,6 +25,9 @@ dev = [
 [project.scripts]
 dna = "projectdna.cli:app"
 
+[tool.setuptools.package-data]
+projectdna = ["dashboard/static/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

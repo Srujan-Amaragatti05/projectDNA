@@ -1,0 +1,1266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="projectdna-csrf-token" content="__PROJECTDNA_CSRF_TOKEN__">
+  <title>ProjectDNA Local Dashboard</title>
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --panel: #ffffff;
+      --ink: #172033;
+      --muted: #64708a;
+      --border: #dce2ee;
+      --accent: #3559c7;
+      --accent-soft: #e8eeff;
+      --good: #157347;
+      --good-soft: #e7f5ee;
+      --bad: #b02a37;
+      --bad-soft: #fbeaec;
+      --warn: #946200;
+      --warn-soft: #fff4d6;
+      --shadow: 0 8px 24px rgba(23, 32, 51, 0.07);
+      --radius: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      color: var(--ink);
+      background: var(--bg);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+    }
+
+    button, input, select {
+      font: inherit;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-columns: 230px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      background: #131b2e;
+      color: #e9eefb;
+      padding: 22px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .brand {
+      padding: 4px 10px 10px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .brand-name {
+      font-size: 1.1rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+
+    .brand-sub {
+      margin-top: 4px;
+      font-size: 0.78rem;
+      color: #aab6d3;
+    }
+
+    .nav {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .nav-btn {
+      width: 100%;
+      text-align: left;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: #cbd5ea;
+      padding: 10px 12px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+
+    .nav-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #ffffff;
+    }
+
+    .nav-btn[aria-current="page"] {
+      background: #3559c7;
+      color: #ffffff;
+    }
+
+    .sidebar-foot {
+      margin-top: auto;
+      padding: 10px;
+      font-size: 0.74rem;
+      line-height: 1.45;
+      color: #93a1c2;
+    }
+
+    .main {
+      padding: 24px clamp(18px, 3vw, 38px) 40px;
+      min-width: 0;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .topbar h1 {
+      margin: 0;
+      font-size: 1.45rem;
+      letter-spacing: -0.01em;
+    }
+
+    .alert {
+      margin-bottom: 16px;
+      border-radius: 10px;
+      padding: 11px 14px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+
+    .alert.error {
+      color: var(--bad);
+      background: var(--bad-soft);
+      border-color: #f0c2c8;
+    }
+
+    .alert.success {
+      color: var(--good);
+      background: var(--good-soft);
+      border-color: #bfe2cf;
+    }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+
+    .panel h2 {
+      margin: 0 0 12px;
+      font-size: 1rem;
+    }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 16px;
+    }
+
+    .card-label {
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .card-value {
+      margin-top: 8px;
+      font-size: 1.55rem;
+      font-weight: 750;
+      overflow-wrap: anywhere;
+    }
+
+    .card-value.good {
+      color: var(--good);
+    }
+
+    .card-value.bad {
+      color: var(--bad);
+    }
+
+    .card-note {
+      margin-top: 5px;
+      color: var(--muted);
+      font-size: 0.78rem;
+    }
+
+    .btn {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 13px;
+      background: #ffffff;
+      color: var(--ink);
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn:hover {
+      background: #f0f3f9;
+    }
+
+    .btn-primary {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: #2c4bb1;
+    }
+
+    .btn-danger {
+      border-color: #e7b6bd;
+      background: var(--bad-soft);
+      color: var(--bad);
+      padding: 5px 10px;
+      font-size: 0.82rem;
+    }
+
+    .btn-danger:hover {
+      background: #f6d7db;
+    }
+
+    .btn:disabled {
+      cursor: not-allowed;
+      opacity: 0.5;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      align-items: end;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .field label {
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-weight: 700;
+    }
+
+    .field input, .field select {
+      width: 100%;
+      min-width: 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 9px;
+      background: #ffffff;
+      color: var(--ink);
+    }
+
+    .field input:focus, .field select:focus {
+      outline: 2px solid #b9c8f5;
+      border-color: var(--accent);
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: end;
+      margin-bottom: 14px;
+    }
+
+    .toolbar .field {
+      min-width: 150px;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+
+    th {
+      text-align: left;
+      background: #f7f9fd;
+      color: var(--muted);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 8px 10px;
+      border-bottom: 1px solid #edf0f6;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+
+    tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .empty-cell {
+      text-align: center;
+      color: var(--muted);
+      padding: 18px 10px;
+    }
+
+    .badge {
+      display: inline-block;
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      background: #eef1f7;
+      color: #4e5a72;
+      white-space: nowrap;
+    }
+
+    .badge.good {
+      background: var(--good-soft);
+      color: var(--good);
+    }
+
+    .badge.bad {
+      background: var(--bad-soft);
+      color: var(--bad);
+    }
+
+    .badge.warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.82rem;
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(13, 20, 35, 0.55);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 50;
+    }
+
+    .modal {
+      width: min(620px, 100%);
+      background: var(--panel);
+      border-radius: 14px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.25);
+      padding: 20px;
+    }
+
+    .modal h2 {
+      margin: 0 0 8px;
+      font-size: 1.1rem;
+    }
+
+    .modal p {
+      margin: 0 0 12px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .token-box {
+      background: #131b2e;
+      color: #e9eefb;
+      border-radius: 10px;
+      padding: 14px;
+      overflow-wrap: anywhere;
+      word-break: break-all;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.9rem;
+      user-select: all;
+    }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 16px;
+    }
+
+    .page-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .page-heading h2 {
+      margin: 0;
+    }
+
+    @media (max-width: 780px) {
+      .app-shell {
+        grid-template-columns: 1fr;
+      }
+
+      .sidebar {
+        padding: 14px;
+      }
+
+      .brand {
+        padding-bottom: 8px;
+      }
+
+      .nav {
+        flex-direction: row;
+        flex-wrap: wrap;
+      }
+
+      .nav-btn {
+        width: auto;
+      }
+
+      .sidebar-foot {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-name">ProjectDNA</div>
+        <div class="brand-sub">Local administration dashboard</div>
+      </div>
+      <nav class="nav" aria-label="Dashboard sections">
+        <button class="nav-btn" type="button" data-tab="overview" aria-current="page">Overview</button>
+        <button class="nav-btn" type="button" data-tab="projects">Projects</button>
+        <button class="nav-btn" type="button" data-tab="clients">Clients</button>
+        <button class="nav-btn" type="button" data-tab="grants">Grants</button>
+        <button class="nav-btn" type="button" data-tab="audit">Audit Log</button>
+      </nav>
+      <div class="sidebar-foot">
+        Loopback-only local server. Read views use read-only connections; changes go through the ProjectDNA service.
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="topbar">
+        <h1 id="page-title">Overview</h1>
+        <button class="btn" id="refresh-button" type="button">Refresh</button>
+      </div>
+
+      <div class="alert" id="alert" role="alert" hidden></div>
+
+      <section id="tab-overview" class="tab-panel" aria-labelledby="page-title">
+        <div class="cards">
+          <div class="card">
+            <div class="card-label">Background Service</div>
+            <div class="card-value" id="overview-service">—</div>
+            <div class="card-note">Single-writer daemon status</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Projects</div>
+            <div class="card-value" id="overview-projects">—</div>
+            <div class="card-note">Registered and indexed projects</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Clients</div>
+            <div class="card-value" id="overview-clients">—</div>
+            <div class="card-note">CEA client identities</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Grants</div>
+            <div class="card-value" id="overview-grants">—</div>
+            <div class="card-note">Permission grants</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Audit Events</div>
+            <div class="card-value" id="overview-audit">—</div>
+            <div class="card-note">Recorded authorization decisions</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-projects" class="tab-panel" hidden>
+        <div class="panel">
+          <div class="page-heading">
+            <h2>Registered Projects</h2>
+            <span class="muted" id="projects-count"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Name</th>
+                  <th>Root Path</th>
+                  <th>Status</th>
+                  <th>Last Scanned</th>
+                  <th>Files</th>
+                  <th>Syntax Errors</th>
+                </tr>
+              </thead>
+              <tbody id="projects-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-clients" class="tab-panel" hidden>
+        <div class="panel">
+          <h2>Create Client</h2>
+          <form id="client-form" class="form-grid">
+            <div class="field">
+              <label for="client-name">Name</label>
+              <input id="client-name" name="name" type="text" autocomplete="off" required>
+            </div>
+            <div class="field">
+              <label for="client-notes">Notes (optional)</label>
+              <input id="client-notes" name="notes" type="text" autocomplete="off">
+            </div>
+            <div>
+              <button class="btn btn-primary" type="submit">Create Client</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
+          <div class="page-heading">
+            <h2>Clients</h2>
+            <span class="muted" id="clients-count"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Name</th>
+                  <th>Status</th>
+                  <th>Created</th>
+                  <th>Revoked</th>
+                  <th>Notes</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="clients-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-grants" class="tab-panel" hidden>
+        <div class="panel">
+          <h2>Create Grant</h2>
+          <form id="grant-form" class="form-grid">
+            <div class="field">
+              <label for="grant-client">Client</label>
+              <select id="grant-client" required></select>
+            </div>
+            <div class="field">
+              <label for="grant-permission">Permission</label>
+              <select id="grant-permission">
+                <option value="PROJECT_DISCOVERY">PROJECT_DISCOVERY</option>
+                <option value="PROJECT_STATUS">PROJECT_STATUS</option>
+                <option value="CODE_SEARCH">CODE_SEARCH</option>
+                <option value="SYMBOL_SEARCH">SYMBOL_SEARCH</option>
+                <option value="FILE_CONTEXT">FILE_CONTEXT</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="grant-project">Project</label>
+              <select id="grant-project"></select>
+            </div>
+            <div class="field">
+              <label for="grant-path">Path Pattern</label>
+              <input id="grant-path" type="text" placeholder="e.g. src/**" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="grant-destination">Destination</label>
+              <input id="grant-destination" type="text" placeholder="optional exact destination" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="grant-redaction">Redaction</label>
+              <select id="grant-redaction">
+                <option value="block">block</option>
+                <option value="redact">redact</option>
+                <option value="allow">allow</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="grant-expires">Expires (ISO 8601)</label>
+              <input id="grant-expires" type="text" placeholder="optional, e.g. 2035-01-01T00:00:00Z" autocomplete="off">
+            </div>
+            <div>
+              <button class="btn btn-primary" type="submit">Create Grant</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
+          <div class="page-heading">
+            <h2>Grants</h2>
+            <span class="muted" id="grants-count"></span>
+          </div>
+          <div class="toolbar">
+            <div class="field">
+              <label for="grant-filter-client">Filter by Client</label>
+              <select id="grant-filter-client"></select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Client</th>
+                  <th>Project</th>
+                  <th>Permission</th>
+                  <th>Path</th>
+                  <th>Destination</th>
+                  <th>Redaction</th>
+                  <th>Expires</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="grants-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-audit" class="tab-panel" hidden>
+        <div class="panel">
+          <div class="page-heading">
+            <h2>Recent Audit Events</h2>
+            <span class="muted" id="audit-count"></span>
+          </div>
+          <div class="toolbar">
+            <div class="field">
+              <label for="audit-filter-client">Filter by Client</label>
+              <select id="audit-filter-client"></select>
+            </div>
+            <div class="field">
+              <label for="audit-limit">Limit (1–500)</label>
+              <input id="audit-limit" type="number" min="1" max="500" value="50">
+            </div>
+            <div>
+              <button class="btn" id="audit-apply" type="button">Apply</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Time</th>
+                  <th>Client</th>
+                  <th>Action</th>
+                  <th>Decision</th>
+                  <th>Project</th>
+                  <th>Path</th>
+                  <th>Reason</th>
+                  <th>Redacted</th>
+                  <th>Destination</th>
+                </tr>
+              </thead>
+              <tbody id="audit-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="token-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+      <h2 id="token-modal-title">One-time client token</h2>
+      <p>Copy this token now. It is shown once and cannot be recovered from the dashboard or database.</p>
+      <div class="token-box"><code id="token-value"></code></div>
+      <div class="modal-actions">
+        <button class="btn" id="token-copy" type="button">Copy Token</button>
+        <button class="btn btn-primary" id="token-close" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const csrfToken = document.querySelector('meta[name="projectdna-csrf-token"]').getAttribute("content") || "";
+      const state = {
+        projects: [],
+        clients: [],
+        grants: [],
+        auditLogs: []
+      };
+
+      const tabTitles = {
+        overview: "Overview",
+        projects: "Projects",
+        clients: "Clients",
+        grants: "Grants",
+        audit: "Audit Log"
+      };
+
+      function byId(id) {
+        return document.getElementById(id);
+      }
+
+      function makeElement(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) {
+          node.className = className;
+        }
+        if (text !== undefined && text !== null) {
+          node.textContent = String(text);
+        }
+        return node;
+      }
+
+      function displayValue(value) {
+        if (value === null || value === undefined || value === "") {
+          return "—";
+        }
+        return String(value);
+      }
+
+      function makeCell(value, className) {
+        const cell = document.createElement("td");
+        if (className) {
+          cell.className = className;
+        }
+        cell.textContent = displayValue(value);
+        return cell;
+      }
+
+      function makeBadgeCell(text, kind) {
+        const cell = document.createElement("td");
+        const badge = makeElement("span", "badge" + (kind ? " " + kind : ""), text);
+        cell.appendChild(badge);
+        return cell;
+      }
+
+      function makeEmptyRow(colspan, message) {
+        const row = document.createElement("tr");
+        const cell = makeElement("td", "empty-cell", message);
+        cell.colSpan = colspan;
+        row.appendChild(cell);
+        return row;
+      }
+
+      function showAlert(message, kind) {
+        const alert = byId("alert");
+        alert.textContent = message;
+        alert.className = "alert " + (kind || "error");
+        alert.hidden = false;
+      }
+
+      function clearAlert() {
+        const alert = byId("alert");
+        alert.textContent = "";
+        alert.hidden = true;
+      }
+
+      async function parseResponse(response) {
+        let data = null;
+        try {
+          data = await response.json();
+        } catch (error) {
+          data = null;
+        }
+        if (!response.ok) {
+          const message = data && typeof data.error === "string" ? data.error : "Request failed with status " + response.status + ".";
+          const failure = new Error(message);
+          failure.status = response.status;
+          failure.code = data && typeof data.code === "string" ? data.code : null;
+          throw failure;
+        }
+        return data || {};
+      }
+
+      async function apiGet(path) {
+        const response = await fetch(path, {
+          method: "GET",
+          headers: { "Accept": "application/json" },
+          cache: "no-store",
+          credentials: "same-origin"
+        });
+        return parseResponse(response);
+      }
+
+      async function apiSend(method, path, payload) {
+        const options = {
+          method: method,
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-ProjectDNA-CSRF": csrfToken
+          },
+          cache: "no-store",
+          credentials: "same-origin"
+        };
+        if (payload !== undefined) {
+          options.body = JSON.stringify(payload);
+        }
+        const response = await fetch(path, options);
+        return parseResponse(response);
+      }
+
+      function activateTab(name) {
+        document.querySelectorAll(".nav-btn").forEach(function (button) {
+          const active = button.getAttribute("data-tab") === name;
+          if (active) {
+            button.setAttribute("aria-current", "page");
+          } else {
+            button.removeAttribute("aria-current");
+          }
+        });
+        document.querySelectorAll(".tab-panel").forEach(function (panel) {
+          panel.hidden = panel.id !== "tab-" + name;
+        });
+        byId("page-title").textContent = tabTitles[name] || "Overview";
+      }
+
+      function setSelectOptions(select, includeAll, allLabel, items) {
+        const previous = select.value;
+        const options = [];
+        if (includeAll) {
+          const allOption = document.createElement("option");
+          allOption.value = "";
+          allOption.textContent = allLabel;
+          options.push(allOption);
+        }
+        items.forEach(function (item) {
+          const option = document.createElement("option");
+          option.value = String(item.value);
+          option.textContent = item.label;
+          options.push(option);
+        });
+        select.replaceChildren.apply(select, options);
+        if (previous && Array.from(select.options).some(function (option) { return option.value === previous; })) {
+          select.value = previous;
+        } else if (select.options.length > 0) {
+          select.selectedIndex = 0;
+        }
+      }
+
+      function clientLabel(client) {
+        return client.name + " (#" + client.id + ")";
+      }
+
+      function updateClientSelects() {
+        const clientItems = state.clients.map(function (client) {
+          return { value: client.id, label: clientLabel(client) };
+        });
+        setSelectOptions(byId("grant-filter-client"), true, "All clients", clientItems);
+        setSelectOptions(byId("audit-filter-client"), true, "All clients", clientItems);
+        setSelectOptions(byId("grant-client"), true, "Select a client", clientItems);
+      }
+
+      function updateProjectSelect() {
+        const projectItems = state.projects.map(function (project) {
+          return { value: project.id, label: project.name + " (#" + project.id + ")" };
+        });
+        setSelectOptions(byId("grant-project"), true, "Any project", projectItems);
+      }
+
+      function renderOverview(data) {
+        const running = Boolean(data.service_running);
+        const serviceEl = byId("overview-service");
+        serviceEl.textContent = running ? "Running" : "Stopped";
+        serviceEl.className = "card-value " + (running ? "good" : "bad");
+        const counts = data.counts || {};
+        byId("overview-projects").textContent = displayValue(counts.projects);
+        byId("overview-clients").textContent = displayValue(counts.clients);
+        byId("overview-grants").textContent = displayValue(counts.grants);
+        byId("overview-audit").textContent = displayValue(counts.audit_logs);
+      }
+
+      function renderProjects() {
+        const body = byId("projects-body");
+        byId("projects-count").textContent = state.projects.length + " project(s)";
+        if (state.projects.length === 0) {
+          body.replaceChildren(makeEmptyRow(7, "No projects registered."));
+          return;
+        }
+        const rows = state.projects.map(function (project) {
+          const row = document.createElement("tr");
+          row.appendChild(makeCell(project.id));
+          row.appendChild(makeCell(project.name));
+          row.appendChild(makeCell(project.root_path, "mono"));
+          row.appendChild(makeBadgeCell(project.status || "unknown", project.status === "active" ? "good" : "warn"));
+          row.appendChild(makeCell(project.last_scanned_at || "Never"));
+          row.appendChild(makeCell(project.file_count));
+          row.appendChild(makeCell(project.syntax_error_count));
+          return row;
+        });
+        body.replaceChildren.apply(body, rows);
+      }
+
+      function renderClients() {
+        const body = byId("clients-body");
+        byId("clients-count").textContent = state.clients.length + " client(s)";
+        if (state.clients.length === 0) {
+          body.replaceChildren(makeEmptyRow(7, "No clients registered."));
+          return;
+        }
+        const rows = state.clients.map(function (client) {
+          const row = document.createElement("tr");
+          row.appendChild(makeCell(client.id));
+          row.appendChild(makeCell(client.name));
+          const kind = client.status === "enabled" ? "good" : (client.status === "revoked" ? "bad" : "warn");
+          row.appendChild(makeBadgeCell(client.status, kind));
+          row.appendChild(makeCell(client.created_at));
+          row.appendChild(makeCell(client.revoked_at));
+          row.appendChild(makeCell(client.notes));
+
+          const actions = document.createElement("td");
+          const button = makeElement("button", "btn btn-danger", "Revoke");
+          button.type = "button";
+          button.disabled = Boolean(client.revoked_at);
+          button.addEventListener("click", function () {
+            revokeClient(client);
+          });
+          actions.appendChild(button);
+          row.appendChild(actions);
+          return row;
+        });
+        body.replaceChildren.apply(body, rows);
+      }
+
+      function clientNameById(clientId) {
+        const match = state.clients.find(function (client) { return client.id === clientId; });
+        return match ? clientLabel(match) : "#" + clientId;
+      }
+
+      function projectNameById(projectId) {
+        if (projectId === null || projectId === undefined) {
+          return "Any";
+        }
+        const match = state.projects.find(function (project) { return project.id === projectId; });
+        return match ? match.name + " (#" + match.id + ")" : "#" + projectId;
+      }
+
+      function renderGrants() {
+        const body = byId("grants-body");
+        byId("grants-count").textContent = state.grants.length + " grant(s)";
+        if (state.grants.length === 0) {
+          body.replaceChildren(makeEmptyRow(10, "No grants found."));
+          return;
+        }
+        const rows = state.grants.map(function (grant) {
+          const row = document.createElement("tr");
+          row.appendChild(makeCell(grant.id));
+          row.appendChild(makeCell(clientNameById(grant.client_id)));
+          row.appendChild(makeCell(projectNameById(grant.project_id)));
+          row.appendChild(makeCell(grant.permission));
+          row.appendChild(makeCell(grant.path_pattern || "(unrestricted)", "mono"));
+          row.appendChild(makeCell(grant.destination));
+          row.appendChild(makeCell(grant.redaction_policy));
+          row.appendChild(makeCell(grant.expires_at || "Never"));
+          row.appendChild(makeBadgeCell(grant.status, grant.status === "active" ? "good" : "bad"));
+
+          const actions = document.createElement("td");
+          const button = makeElement("button", "btn btn-danger", "Revoke");
+          button.type = "button";
+          button.disabled = Boolean(grant.revoked_at);
+          button.addEventListener("click", function () {
+            revokeGrant(grant);
+          });
+          actions.appendChild(button);
+          row.appendChild(actions);
+          return row;
+        });
+        body.replaceChildren.apply(body, rows);
+      }
+
+      function renderAudit(response) {
+        const logs = response.audit_logs || [];
+        state.auditLogs = logs;
+        byId("audit-count").textContent = logs.length + " event(s) shown (limit " + response.limit + ")";
+        const body = byId("audit-body");
+        if (logs.length === 0) {
+          body.replaceChildren(makeEmptyRow(10, "No audit events found."));
+          return;
+        }
+        const rows = logs.map(function (event) {
+          const row = document.createElement("tr");
+          row.appendChild(makeCell(event.id));
+          row.appendChild(makeCell(event.timestamp));
+          row.appendChild(makeCell(event.client_id === null || event.client_id === undefined ? "—" : clientNameById(event.client_id)));
+          row.appendChild(makeCell(event.action));
+          row.appendChild(makeBadgeCell(event.decision, event.decision === "allow" ? "good" : "bad"));
+          row.appendChild(makeCell(event.project_id === null || event.project_id === undefined ? "—" : projectNameById(event.project_id)));
+          row.appendChild(makeCell(event.target_path, "mono"));
+          row.appendChild(makeCell(event.reason));
+          row.appendChild(makeCell(event.redacted_count));
+          row.appendChild(makeCell(event.destination));
+          return row;
+        });
+        body.replaceChildren.apply(body, rows);
+      }
+
+      function grantsPath() {
+        const clientId = byId("grant-filter-client").value;
+        return clientId ? "/api/grants?client_id=" + encodeURIComponent(clientId) : "/api/grants";
+      }
+
+      function auditPath() {
+        const params = [];
+        const clientId = byId("audit-filter-client").value;
+        const limitValue = byId("audit-limit").value.trim();
+        if (clientId) {
+          params.push("client_id=" + encodeURIComponent(clientId));
+        }
+        if (limitValue) {
+          params.push("limit=" + encodeURIComponent(limitValue));
+        }
+        return "/api/audit" + (params.length ? "?" + params.join("&") : "");
+      }
+
+      async function loadGrants() {
+        try {
+          const response = await apiGet(grantsPath());
+          state.grants = response.grants || [];
+          renderGrants();
+        } catch (error) {
+          showAlert(error.message, "error");
+        }
+      }
+
+      async function loadAudit() {
+        try {
+          const response = await apiGet(auditPath());
+          renderAudit(response);
+        } catch (error) {
+          showAlert(error.message, "error");
+        }
+      }
+
+      async function refreshAll() {
+        clearAlert();
+        try {
+          const overview = await apiGet("/api/overview");
+          const projects = await apiGet("/api/projects");
+          state.projects = projects.projects || [];
+          const clients = await apiGet("/api/clients");
+          state.clients = clients.clients || [];
+          updateClientSelects();
+          updateProjectSelect();
+          renderOverview(overview);
+          renderProjects();
+          renderClients();
+          const grants = await apiGet(grantsPath());
+          state.grants = grants.grants || [];
+          renderGrants();
+          const audit = await apiGet(auditPath());
+          renderAudit(audit);
+        } catch (error) {
+          showAlert(error.message, "error");
+        }
+      }
+
+      function showToken(token) {
+        const value = typeof token === "string" ? token : "";
+        byId("token-value").textContent = value;
+        const modal = byId("token-modal");
+        modal.hidden = false;
+        byId("token-close").focus();
+      }
+
+      function hideToken() {
+        byId("token-value").textContent = "";
+        byId("token-modal").hidden = true;
+      }
+
+      async function revokeClient(client) {
+        if (!window.confirm("Revoke client " + clientLabel(client) + "?")) {
+          return;
+        }
+        try {
+          await apiSend("POST", "/api/clients/" + encodeURIComponent(client.id) + "/revoke", {});
+          await refreshAll();
+          showAlert("Client revoked.", "success");
+        } catch (error) {
+          showAlert(error.message, "error");
+        }
+      }
+
+      async function revokeGrant(grant) {
+        if (!window.confirm("Revoke grant #" + grant.id + "?")) {
+          return;
+        }
+        try {
+          await apiSend("POST", "/api/grants/" + encodeURIComponent(grant.id) + "/revoke", {});
+          await refreshAll();
+          showAlert("Grant revoked.", "success");
+        } catch (error) {
+          showAlert(error.message, "error");
+        }
+      }
+
+      document.querySelectorAll(".nav-btn").forEach(function (button) {
+        button.addEventListener("click", function () {
+          activateTab(button.getAttribute("data-tab"));
+        });
+      });
+
+      byId("refresh-button").addEventListener("click", function () {
+        refreshAll();
+      });
+
+      byId("client-form").addEventListener("submit", async function (event) {
+        event.preventDefault();
+        clearAlert();
+        const nameInput = byId("client-name");
+        const notesInput = byId("client-notes");
+        const name = nameInput.value.trim();
+        if (!name) {
+          showAlert("Client name is required.", "error");
+          return;
+        }
+        const payload = { name: name };
+        const notes = notesInput.value.trim();
+        if (notes) {
+          payload.notes = notes;
+        }
+        try {
+          const created = await apiSend("POST", "/api/clients", payload);
+          byId("client-form").reset();
+          showToken(created.token);
+          await refreshAll();
+          showAlert("Client created. Store the one-time token shown in the dialog.", "success");
+        } catch (error) {
+          showAlert(error.message, "error");
+        }
+      });
+
+      byId("grant-form").addEventListener("submit", async function (event) {
+        event.preventDefault();
+        clearAlert();
+        const clientId = Number.parseInt(byId("grant-client").value, 10);
+        if (!Number.isInteger(clientId) || clientId <= 0) {
+          showAlert("Select a client.", "error");
+          return;
+        }
+        const payload = {
+          client_id: clientId,
+          permission: byId("grant-permission").value,
+          redaction_policy: byId("grant-redaction").value
+        };
+        const projectValue = byId("grant-project").value;
+        if (projectValue) {
+          payload.project_id = Number.parseInt(projectValue, 10);
+        }
+        const pathPattern = byId("grant-path").value.trim();
+        if (pathPattern) {
+          payload.path_pattern = pathPattern;
+        }
+        const destination = byId("grant-destination").value.trim();
+        if (destination) {
+          payload.destination = destination;
+        }
+        const expiresAt = byId("grant-expires").value.trim();
+        if (expiresAt) {
+          payload.expires_at = expiresAt;
+        }
+        try {
+          await apiSend("POST", "/api/grants", payload);
+          byId("grant-form").reset();
+          await refreshAll();
+          showAlert("Grant created.", "success");
+        } catch (error) {
+          showAlert(error.message, "error");
+        }
+      });
+
+      byId("grant-filter-client").addEventListener("change", function () {
+        loadGrants();
+      });
+
+      byId("audit-filter-client").addEventListener("change", function () {
+        loadAudit();
+      });
+
+      byId("audit-apply").addEventListener("click", function () {
+        loadAudit();
+      });
+
+      byId("audit-limit").addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          loadAudit();
+        }
+      });
+
+      byId("token-close").addEventListener("click", hideToken);
+
+      byId("token-copy").addEventListener("click", async function () {
+        const token = byId("token-value").textContent;
+        if (!token) {
+          return;
+        }
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(token);
+            showAlert("Token copied to clipboard.", "success");
+          } else {
+            showAlert("Clipboard unavailable. Select and copy the token manually.", "error");
+          }
+        } catch (error) {
+          showAlert("Clipboard unavailable. Select and copy the token manually.", "error");
+        }
+      });
+
+      document.addEventListener("keydown", function (event) {
+        if (event.key === "Escape" && !byId("token-modal").hidden) {
+          hideToken();
+        }
+      });
+
+      refreshAll();
+    })();
+  </script>
+</body>
+</html>
