@@ -71,6 +71,11 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+def pid_is_alive(pid: int) -> bool:
+    """Public wrapper around the cross-platform PID liveness probe."""
+    return _pid_is_alive(pid)
+
+
 def cleanup_stale_service_state() -> bool:
     """Remove ``service.json`` only when its recorded PID is dead and no writer holds the lock.
 
@@ -84,7 +89,7 @@ def cleanup_stale_service_state() -> bool:
     pid = state.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
-    if _pid_is_alive(pid):
+    if pid_is_alive(pid):
         return False
     if is_writer_lock_held():
         return False

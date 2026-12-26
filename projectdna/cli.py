@@ -13,7 +13,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.panel import Panel
 
-from projectdna import __version__, cli_connect
+from projectdna import __version__, cli_connect, doctor
 from projectdna.db.connection import get_ro_connection
 from projectdna.db.repository import ProjectRepository, IndexRepository, normalize_path
 from projectdna.db.schema import SchemaVersionError
@@ -1237,6 +1237,22 @@ def disconnect_cmd(
 
     if not_found or revocation_failed or config_failed:
         raise typer.Exit(code=1)
+
+
+@app.command(name="doctor")
+def doctor_cmd(
+    fix: bool = typer.Option(
+        False,
+        "--fix",
+        help=(
+            "Remove a stale service.json only when its recorded PID is dead "
+            "and writer.lock is not held"
+        ),
+    ),
+):
+    """Run read-only diagnostics for installation, service, and database health."""
+    report = doctor.collect_diagnostics(fix=fix)
+    typer.echo(doctor.render_report(report))
 
 
 @app.command(name="audit")

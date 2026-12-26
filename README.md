@@ -85,6 +85,13 @@ dna connect claude C:\path\to\MyProject --print-json
 # Revoke the client and remove only ProjectDNA from its MCP config
 dna disconnect claude
 
+# Diagnose PATH, service/daemon health, schema version, and client grants
+dna doctor
+
+# Optionally remove a stale service.json after confirming its PID is dead
+# and writer.lock is not held
+dna doctor --fix
+
 # Inspect recent authorization decisions
 dna audit
 ```
@@ -147,6 +154,7 @@ dna grant revoke <grant-id>
 dna audit --client <client-id> --limit 100
 dna service status
 dna service stop
+dna doctor
 ```
 
 `dna grant add` accepts `--destination <exact-value>` and `--expires <ISO-8601>`
