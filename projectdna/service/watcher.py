@@ -147,7 +147,9 @@ class ProjectWatcherManager:
         self._observer: Optional[Observer] = None
         self._watches: Dict[int, Any] = {}  # project_id -> watchdog watch object
         self._handlers: Dict[int, DebouncedChangeHandler] = {}
-        self._lock = threading.Lock()
+        # Reentrant so watch_project can safely refresh an existing watch via
+        # unwatch_project/start while holding the manager lock.
+        self._lock = threading.RLock()
 
     def start(self) -> None:
         with self._lock:

@@ -73,6 +73,18 @@ dna grant add --client 1 --project MyProject --preset readonly
 # Optional: path-restricted file access
 dna grant add --client 1 --permission FILE_CONTEXT --project MyProject --path "src/**" --redaction redact
 
+# One-command onboarding: create a client, apply the readonly preset, and
+# safely merge ProjectDNA into the client's MCP config JSON
+dna connect claude C:\path\to\MyProject
+dna connect opencode C:\path\to\MyProject --preset search-only
+
+# Override the config path, print a snippet instead, or register a custom alias
+dna connect my-tool C:\path\to\MyProject --config-path C:\path\to\config.json --register-client
+dna connect claude C:\path\to\MyProject --print-json
+
+# Revoke the client and remove only ProjectDNA from its MCP config
+dna disconnect claude
+
 # Inspect recent authorization decisions
 dna audit
 ```
