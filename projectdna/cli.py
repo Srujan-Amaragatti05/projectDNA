@@ -23,6 +23,7 @@ from projectdna.models import ProjectRecord
 from projectdna.security import (
     DEFAULT_AUDIT_LIMIT,
     MAX_AUDIT_LIMIT,
+    expand_preset,
     list_clients,
     list_grants,
     list_recent_audit_logs,
@@ -806,38 +807,8 @@ def client_revoke_cmd(
     )
 
 
-@grant_app.command(name="add")
-def grant_add_cmd(
-    client_id: int = typer.Option(..., "--client", help="Client ID receiving the grant"),
-    permission: str = typer.Option(..., "--permission", help="Permission (e.g. CODE_SEARCH)"),
-    project: Optional[str] = typer.Option(
-        None, "--project", help="Project name, ID, or canonical root path"
-    ),
-    path_pattern: Optional[str] = typer.Option(None, "--path", help="Relative path glob pattern"),
-    destination: Optional[str] = typer.Option(None, "--destination", help="Exact destination"),
-    redaction: str = typer.Option(
-        "block", "--redaction", help="Secret handling policy: block, redact, or allow"
-    ),
-    expires_at: Optional[str] = typer.Option(
-        None, "--expires", help="Optional ISO 8601 expiry timestamp"
-    ),
-):
-    """Create a permission grant for a CEA client via the background service."""
-    payload: Dict[str, Any] = {
-        "client_id": client_id,
-        "permission": permission,
-        "redaction_policy": redaction,
-    }
-    if project is not None:
-        payload["project"] = project
-    if path_pattern is not None:
-        payload["path_pattern"] = path_pattern
-    if destination is not None:
-        payload["destination"] = destination
-    if expires_at is not None:
-        payload["expires_at"] = expires_at
-
-    result = _run_security_ipc("grant.create", payload)
+def _print_grant_created(result: Dict[str, Any]) -> None:
+    """Render one created grant using the established ``dna grant add`` format."""
     console.print(f"[bold green]Grant created:[/bold green] ID {result.get('id')}")
     console.print(f"  Client:      {result.get('client_id')}")
     console.print(f"  Permission:  {escape(str(result.get('permission')))}")
@@ -853,6 +824,81 @@ def grant_add_cmd(
     )
     console.print(f"  Redaction:   {escape(str(result.get('redaction_policy')))}")
     console.print(f"  Expires:     {escape(str(result.get('expires_at') or 'never'))}")
+
+
+@grant_app.command(name="add")
+def grant_add_cmd(
+    client_id: int = typer.Option(..., "--client", help="Client ID receiving the grant"),
+    permission: Optional[str] = typer.Option(
+        None, "--permission", help="Permission (e.g. CODE_SEARCH)"
+    ),
+    preset: Optional[str] = typer.Option(
+        None,
+        "--preset",
+        help="Built-in grant preset to expand (e.g. readonly, search-only)",
+    ),
+    project: Optional[str] = typer.Option(
+        None, "--project", help="Project name, ID, or canonical root path"
+    ),
+    path_pattern: Optional[str] = typer.Option(None, "--path", help="Relative path glob pattern"),
+    destination: Optional[str] = typer.Option(None, "--destination", help="Exact destination"),
+    redaction: Optional[str] = typer.Option(
+        None,
+        "--redaction",
+        help="Secret handling policy: block, redact, or allow "
+        "(defaults: block for --permission, redact for --preset)",
+    ),
+    expires_at: Optional[str] = typer.Option(
+        None, "--expires", help="Optional ISO 8601 expiry timestamp"
+    ),
+):
+    """Create one or more permission grants for a CEA client via the background service."""
+    if permission is not None and preset is not None:
+        err_console.print(
+            "[red]Error:[/red] Cannot use --preset and --permission together. "
+            "Choose one."
+        )
+        raise typer.Exit(code=1)
+    if permission is None and preset is None:
+        err_console.print(
+            "[red]Error:[/red] Provide either --permission or --preset."
+        )
+        raise typer.Exit(code=1)
+
+    def _base_payload(grant_permission: str, grant_redaction: str) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "client_id": client_id,
+            "permission": grant_permission,
+            "redaction_policy": grant_redaction,
+        }
+        if project is not None:
+            payload["project"] = project
+        if path_pattern is not None:
+            payload["path_pattern"] = path_pattern
+        if destination is not None:
+            payload["destination"] = destination
+        if expires_at is not None:
+            payload["expires_at"] = expires_at
+        return payload
+
+    if preset is not None:
+        try:
+            expanded = expand_preset(preset, redaction_policy=redaction)
+        except ValueError as exc:
+            err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+            raise typer.Exit(code=1)
+
+        for grant_permission, grant_redaction in expanded:
+            payload = _base_payload(grant_permission.value, grant_redaction.value)
+            result = _run_security_ipc("grant.create", payload)
+            _print_grant_created(result)
+        return
+
+    assert permission is not None
+    effective_redaction = redaction if redaction is not None else "block"
+    payload = _base_payload(permission, effective_redaction)
+    result = _run_security_ipc("grant.create", payload)
+    _print_grant_created(result)
 
 
 @grant_app.command(name="list")

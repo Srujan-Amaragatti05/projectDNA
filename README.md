@@ -67,6 +67,9 @@ dna client add my-agent
 # Grant scoped, redacting access to the project for client ID 1
 dna grant add --client 1 --permission CODE_SEARCH --project MyProject --redaction redact
 
+# Or grant a built-in bundle in one command (`readonly` or `search-only`)
+dna grant add --client 1 --project MyProject --preset readonly
+
 # Optional: path-restricted file access
 dna grant add --client 1 --permission FILE_CONTEXT --project MyProject --path "src/**" --redaction redact
 

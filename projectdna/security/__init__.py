@@ -31,6 +31,13 @@ from projectdna.security.grants import (
     revoke_grant,
 )
 from projectdna.security.permissions import Permission, RedactionPolicy
+from projectdna.security.presets import (
+    GRANT_PRESETS,
+    GrantPreset,
+    expand_grant_preset,
+    expand_preset,
+    get_preset,
+)
 from projectdna.security.policy import (
     AuthorizationDecision,
     evaluate_policy,
@@ -51,6 +58,8 @@ __all__ = [
     "ClientRegistration",
     "ClientRevokedError",
     "DEFAULT_AUDIT_LIMIT",
+    "GRANT_PRESETS",
+    "GrantPreset",
     "GrantRecord",
     "InvalidClientTokenError",
     "MAX_AUDIT_LIMIT",
@@ -64,9 +73,12 @@ __all__ = [
     "create_grant",
     "detect_secrets",
     "evaluate_policy",
+    "expand_grant_preset",
+    "expand_preset",
     "find_client_by_token",
     "get_client",
     "get_grant",
+    "get_preset",
     "has_eligible_grant",
     "hash_client_token",
     "list_audit_logs",
