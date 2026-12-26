@@ -73,28 +73,12 @@ dna grant add --client 1 --project MyProject --preset readonly
 # Optional: path-restricted file access
 dna grant add --client 1 --permission FILE_CONTEXT --project MyProject --path "src/**" --redaction redact
 
-# One-command onboarding: create a client, apply the readonly preset, and
-# safely merge ProjectDNA into the client's MCP config JSON
-dna connect claude C:\path\to\MyProject
-dna connect opencode C:\path\to\MyProject --preset search-only
-
-# Override the config path, print a snippet instead, or register a custom alias
-dna connect my-tool C:\path\to\MyProject --config-path C:\path\to\config.json --register-client
-dna connect claude C:\path\to\MyProject --print-json
-
-# Revoke the client and remove only ProjectDNA from its MCP config
-dna disconnect claude
-
-# Diagnose PATH, service/daemon health, schema version, and client grants
-dna doctor
-
-# Optionally remove a stale service.json after confirming its PID is dead
-# and writer.lock is not held
-dna doctor --fix
-
 # Inspect recent authorization decisions
 dna audit
 ```
+
+For single-command client onboarding, see
+[Zero-Friction Onboarding](#zero-friction-onboarding) below.
 
 Useful read-only graph commands (the same commands work for Python, JS/TS, and
 Go files/symbols):
@@ -110,6 +94,104 @@ dna calls calculate_total --project MyProject --limit 20
 dna calls runApp --project MyProject --limit 20
 dna calls Server.Start --project MyProject --limit 20
 ```
+
+## Zero-Friction Onboarding
+
+ProjectDNA provides a one-command onboarding flow for MCP clients. The
+default-deny CEA model is unchanged: `connect` creates an explicit client
+identity, applies explicit scoped grants through the background daemon, and
+updates only the `mcpServers.projectdna` entry in the client's configuration
+JSON.
+
+### Connect a client
+
+```powershell
+dna connect <client> [project]
+```
+
+`project` defaults to the current directory (`.`). `connect` ensures the
+background service is running, registers and indexes the project, creates a
+client identity, applies the selected grant preset, and safely merges
+ProjectDNA into the client's MCP configuration without disturbing other
+servers. The generated one-time token is written only to the client config
+file and is never printed. Restart the AI client and verify ProjectDNA via
+`/mcp`.
+
+The built-in client registry resolves the OS-specific configuration path for
+these aliases automatically: `agy`, `gemini`, `claude`, and `opencode`.
+
+### Grant presets
+
+`dna connect` defaults to `--preset readonly`. Both built-in presets use the
+`redact` redaction policy and expand into individual scoped grants:
+
+- `readonly`: `PROJECT_DISCOVERY`, `PROJECT_STATUS`, `CODE_SEARCH`,
+  `SYMBOL_SEARCH`, and `FILE_CONTEXT`.
+- `search-only`: `PROJECT_DISCOVERY`, `PROJECT_STATUS`, `CODE_SEARCH`, and
+  `SYMBOL_SEARCH`.
+
+```powershell
+# Default: readonly preset for the current directory
+dna connect claude
+
+# Connect another project with the smaller search-only preset
+dna connect opencode C:\path\to\MyProject --preset search-only
+```
+
+### Config overrides, JSON snippets, and custom aliases
+
+```powershell
+# Manual override: target a specific config file for any client name
+dna connect my-client C:\path\to\MyProject --config-path C:\path\to\config.json
+
+# Print a ready-to-paste JSON snippet instead of modifying a config file
+dna connect claude C:\path\to\MyProject --print-json
+
+# Persist a custom alias and its config path for reuse
+dna connect my-client C:\path\to\MyProject --config-path C:\path\to\config.json --register-client
+
+# Reuse the saved alias on later connect/disconnect commands
+dna connect my-client C:\path\to\MyProject
+```
+
+- `--config-path <path>` overrides the built-in or saved custom config path.
+- `--print-json` prints only the ready-to-paste JSON snippet with the token
+  placeholder `PASTE_ACTIVE_CLIENT_TOKEN`; it does not modify any config file
+  and cannot be combined with `--register-client`.
+- `--register-client` requires `--config-path` and saves the custom alias in
+  `<data_dir>/custom_clients.json` for reuse. Built-in aliases cannot be
+  registered as custom aliases; use `--config-path` to override them instead.
+
+### Disconnect and diagnose
+
+```powershell
+# Revoke the matching client and remove only the ProjectDNA MCP entry
+dna disconnect claude
+dna disconnect my-client --config-path C:\path\to\config.json
+
+# Read-only health report: PATH/fallback command, service state and PID/lock
+# state, IPC ping result, schema version, project count, and client grants
+dna doctor
+
+# Remove a stale service.json only after confirming its recorded PID is dead
+# and writer.lock is not held
+dna doctor --fix
+```
+
+`dna disconnect <client>` resolves the client by built-in alias, saved custom
+alias, CEA client name/ID, or explicit config path, revokes it through the
+daemon, and removes only `mcpServers.projectdna` while preserving other servers
+and top-level config keys. Already-revoked and unknown clients are reported
+cleanly.
+
+`dna doctor` is read-only by default and distinguishes a cleanly stopped
+service, stale `service.json`, a hung/unresponsive daemon, and a healthy running
+daemon. It also reports whether `dna` is on `PATH` (printing the exact
+`<sys.executable> -m projectdna.cli` fallback command when it is not), database
+schema compatibility, registered project count, and whether active clients have
+active grants. Any warning or failure includes actionable next steps.
+`dna doctor --fix` only removes a stale `service.json`; it never removes state
+while `writer.lock` is held or the recorded PID is still alive.
 
 ## Supported languages and extraction
 
