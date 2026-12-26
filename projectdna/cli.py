@@ -13,7 +13,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.panel import Panel
 
-from projectdna import __version__
+from projectdna import __version__, cli_connect, doctor
 from projectdna.db.connection import get_ro_connection
 from projectdna.db.repository import ProjectRepository, IndexRepository, normalize_path
 from projectdna.db.schema import SchemaVersionError
@@ -23,6 +23,7 @@ from projectdna.models import ProjectRecord
 from projectdna.security import (
     DEFAULT_AUDIT_LIMIT,
     MAX_AUDIT_LIMIT,
+    expand_preset,
     list_clients,
     list_grants,
     list_recent_audit_logs,
@@ -33,6 +34,7 @@ from projectdna.service.ipc import (
     ServiceUnavailableError,
 )
 from projectdna.service.manager import (
+    cleanup_stale_service_state,
     is_service_running,
     start_service_detached,
     stop_service,
@@ -806,38 +808,8 @@ def client_revoke_cmd(
     )
 
 
-@grant_app.command(name="add")
-def grant_add_cmd(
-    client_id: int = typer.Option(..., "--client", help="Client ID receiving the grant"),
-    permission: str = typer.Option(..., "--permission", help="Permission (e.g. CODE_SEARCH)"),
-    project: Optional[str] = typer.Option(
-        None, "--project", help="Project name, ID, or canonical root path"
-    ),
-    path_pattern: Optional[str] = typer.Option(None, "--path", help="Relative path glob pattern"),
-    destination: Optional[str] = typer.Option(None, "--destination", help="Exact destination"),
-    redaction: str = typer.Option(
-        "block", "--redaction", help="Secret handling policy: block, redact, or allow"
-    ),
-    expires_at: Optional[str] = typer.Option(
-        None, "--expires", help="Optional ISO 8601 expiry timestamp"
-    ),
-):
-    """Create a permission grant for a CEA client via the background service."""
-    payload: Dict[str, Any] = {
-        "client_id": client_id,
-        "permission": permission,
-        "redaction_policy": redaction,
-    }
-    if project is not None:
-        payload["project"] = project
-    if path_pattern is not None:
-        payload["path_pattern"] = path_pattern
-    if destination is not None:
-        payload["destination"] = destination
-    if expires_at is not None:
-        payload["expires_at"] = expires_at
-
-    result = _run_security_ipc("grant.create", payload)
+def _print_grant_created(result: Dict[str, Any]) -> None:
+    """Render one created grant using the established ``dna grant add`` format."""
     console.print(f"[bold green]Grant created:[/bold green] ID {result.get('id')}")
     console.print(f"  Client:      {result.get('client_id')}")
     console.print(f"  Permission:  {escape(str(result.get('permission')))}")
@@ -853,6 +825,81 @@ def grant_add_cmd(
     )
     console.print(f"  Redaction:   {escape(str(result.get('redaction_policy')))}")
     console.print(f"  Expires:     {escape(str(result.get('expires_at') or 'never'))}")
+
+
+@grant_app.command(name="add")
+def grant_add_cmd(
+    client_id: int = typer.Option(..., "--client", help="Client ID receiving the grant"),
+    permission: Optional[str] = typer.Option(
+        None, "--permission", help="Permission (e.g. CODE_SEARCH)"
+    ),
+    preset: Optional[str] = typer.Option(
+        None,
+        "--preset",
+        help="Built-in grant preset to expand (e.g. readonly, search-only)",
+    ),
+    project: Optional[str] = typer.Option(
+        None, "--project", help="Project name, ID, or canonical root path"
+    ),
+    path_pattern: Optional[str] = typer.Option(None, "--path", help="Relative path glob pattern"),
+    destination: Optional[str] = typer.Option(None, "--destination", help="Exact destination"),
+    redaction: Optional[str] = typer.Option(
+        None,
+        "--redaction",
+        help="Secret handling policy: block, redact, or allow "
+        "(defaults: block for --permission, redact for --preset)",
+    ),
+    expires_at: Optional[str] = typer.Option(
+        None, "--expires", help="Optional ISO 8601 expiry timestamp"
+    ),
+):
+    """Create one or more permission grants for a CEA client via the background service."""
+    if permission is not None and preset is not None:
+        err_console.print(
+            "[red]Error:[/red] Cannot use --preset and --permission together. "
+            "Choose one."
+        )
+        raise typer.Exit(code=1)
+    if permission is None and preset is None:
+        err_console.print(
+            "[red]Error:[/red] Provide either --permission or --preset."
+        )
+        raise typer.Exit(code=1)
+
+    def _base_payload(grant_permission: str, grant_redaction: str) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "client_id": client_id,
+            "permission": grant_permission,
+            "redaction_policy": grant_redaction,
+        }
+        if project is not None:
+            payload["project"] = project
+        if path_pattern is not None:
+            payload["path_pattern"] = path_pattern
+        if destination is not None:
+            payload["destination"] = destination
+        if expires_at is not None:
+            payload["expires_at"] = expires_at
+        return payload
+
+    if preset is not None:
+        try:
+            expanded = expand_preset(preset, redaction_policy=redaction)
+        except ValueError as exc:
+            err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+            raise typer.Exit(code=1)
+
+        for grant_permission, grant_redaction in expanded:
+            payload = _base_payload(grant_permission.value, grant_redaction.value)
+            result = _run_security_ipc("grant.create", payload)
+            _print_grant_created(result)
+        return
+
+    assert permission is not None
+    effective_redaction = redaction if redaction is not None else "block"
+    payload = _base_payload(permission, effective_redaction)
+    result = _run_security_ipc("grant.create", payload)
+    _print_grant_created(result)
 
 
 @grant_app.command(name="list")
@@ -920,6 +967,292 @@ def grant_revoke_cmd(
     console.print(
         f"[bold green]Grant revoked:[/bold green] ID {result.get('grant_id')}{suffix}"
     )
+
+
+@app.command(name="connect")
+def connect_cmd(
+    client: str = typer.Argument(..., help="MCP client name or custom alias"),
+    project: str = typer.Argument(".", help="Project directory to register and grant access to"),
+    preset: str = typer.Option(
+        "readonly",
+        "--preset",
+        help="Grant preset to apply (e.g. readonly, search-only)",
+    ),
+    config_path: Optional[str] = typer.Option(
+        None, "--config-path", help="Override the MCP client config JSON path"
+    ),
+    print_json: bool = typer.Option(
+        False,
+        "--print-json",
+        help="Print a ready-to-paste JSON snippet without modifying any config file",
+    ),
+    register_client: bool = typer.Option(
+        False,
+        "--register-client",
+        help="Save this custom client name and --config-path for reuse",
+    ),
+):
+    """Connect an MCP client to a project with one command."""
+    client_name = client.strip() if isinstance(client, str) else ""
+    if not client_name:
+        err_console.print("[red]Error:[/red] Client name must be non-empty.")
+        raise typer.Exit(code=1)
+
+    try:
+        expanded = expand_preset(preset)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1)
+
+    if print_json and register_client:
+        err_console.print(
+            "[red]Error:[/red] --print-json does not modify files and cannot be "
+            "combined with --register-client."
+        )
+        raise typer.Exit(code=1)
+    if register_client and config_path is None:
+        err_console.print(
+            "[red]Error:[/red] --register-client requires --config-path."
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        if register_client:
+            assert config_path is not None
+            cli_connect.register_custom_client(client_name, config_path)
+        resolved_config = cli_connect.resolve_client_config_path(
+            client_name, config_path
+        )
+    except (ValueError, cli_connect.ClientConfigError) as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1)
+
+    if not print_json:
+        try:
+            # Validate an existing config before performing any service mutations.
+            cli_connect.read_json_file(resolved_config)
+        except cli_connect.ClientConfigError as exc:
+            err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+            raise typer.Exit(code=1)
+
+    project_path = Path(project).expanduser().resolve()
+    if not project_path.exists():
+        err_console.print(f"[red]Error:[/red] Path does not exist: {project_path}")
+        raise typer.Exit(code=1)
+    if not project_path.is_dir():
+        err_console.print(f"[red]Error:[/red] Path is not a directory: {project_path}")
+        raise typer.Exit(code=1)
+
+    cleanup_stale_service_state()
+
+    try:
+        ensure_service_running()
+        project_result = send_ipc_request(
+            "add_project", {"path": str(project_path)}
+        )
+        client_result = send_ipc_request("client.create", {"name": client_name})
+        client_id = client_result.get("client_id")
+        token = client_result.get("token")
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("Service did not return a one-time client token.")
+        project_id = project_result.get("project_id")
+        if project_id is None:
+            raise RuntimeError("Service did not return a registered project ID.")
+
+        for grant_permission, grant_redaction in expanded:
+            send_ipc_request(
+                "grant.create",
+                {
+                    "client_id": client_id,
+                    "project_id": project_id,
+                    "permission": grant_permission.value,
+                    "redaction_policy": grant_redaction.value,
+                },
+            )
+    except ServiceUnavailableError as exc:
+        err_console.print(
+            f"[red]Service Error:[/red] {escape(str(exc))}\n"
+            "[dim]Start or restart the background service with 'dna service start' and try again.[/dim]"
+        )
+        raise typer.Exit(code=1)
+    except IPCRemoteError as exc:
+        suffix = f" ({exc.code})" if exc.code else ""
+        err_console.print(f"[red]Error:[/red] {escape(exc.message)}{suffix}")
+        raise typer.Exit(code=1)
+    except Exception as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1)
+
+    if print_json:
+        snippet = cli_connect.render_json_snippet()
+        typer.echo(snippet)
+        err_console.print(
+            f"[yellow]Token omitted for safety: replace {cli_connect.TOKEN_PLACEHOLDER} "
+            "with an active client token. No config file was modified. "
+            "Restart your AI client and verify ProjectDNA via /mcp.[/yellow]"
+        )
+        return
+
+    try:
+        entry = cli_connect.build_server_entry(token)
+        cli_connect.merge_server_into_file(resolved_config, entry)
+    except cli_connect.ClientConfigError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1)
+    except Exception as exc:
+        err_console.print(
+            f"[red]Error updating client config:[/red] {escape(str(exc))}"
+        )
+        raise typer.Exit(code=1)
+    finally:
+        # Drop the one-time secret from local scope as early as possible.
+        token = None
+
+    project_name = project_result.get("name") or project_path.name
+    console.print(
+        f"[bold green]Connected client:[/bold green] {escape(client_name)} "
+        f"(ID: {client_id})"
+    )
+    console.print(
+        f"  Project: {escape(str(project_name))} (ID: {project_id})"
+    )
+    console.print(f"  Preset:  {escape(preset)} ({len(expanded)} grants)")
+    console.print(f"  Config:  {escape(str(resolved_config))}")
+    if register_client:
+        console.print(f"  Alias:   saved as custom client '{escape(client_name)}'")
+    console.print(
+        "[dim]Restart your AI client and verify ProjectDNA is connected via /mcp.[/dim]"
+    )
+
+
+@app.command(name="disconnect")
+def disconnect_cmd(
+    client: str = typer.Argument(..., help="MCP client name, custom alias, or CEA client ID"),
+    config_path: Optional[str] = typer.Option(
+        None, "--config-path", help="Override the MCP client config JSON path"
+    ),
+):
+    """Revoke a client's CEA identity and remove ProjectDNA from its MCP config."""
+    client_name = client.strip() if isinstance(client, str) else ""
+    if not client_name:
+        err_console.print("[red]Error:[/red] Client name must be non-empty.")
+        raise typer.Exit(code=1)
+
+    cleanup_stale_service_state()
+
+    not_found = False
+    revocation_failed = False
+    try:
+        ensure_service_running()
+        listed = send_ipc_request("client.list", {})
+        clients = listed.get("clients", []) if isinstance(listed, dict) else []
+        if not isinstance(clients, list):
+            clients = []
+
+        target = None
+        if client_name.isdigit():
+            target = next(
+                (
+                    item
+                    for item in clients
+                    if isinstance(item, dict)
+                    and item.get("id") == int(client_name)
+                ),
+                None,
+            )
+        if target is None:
+            matches = [
+                item
+                for item in clients
+                if isinstance(item, dict)
+                and str(item.get("name", "")).strip().lower()
+                == client_name.lower()
+            ]
+            active_matches = [
+                item
+                for item in matches
+                if item.get("revoked_at") is None and item.get("enabled", True)
+            ]
+            pool = active_matches or matches
+            if pool:
+                target = max(pool, key=lambda item: int(item.get("id", 0)))
+
+        if target is None:
+            err_console.print(
+                f"[red]Client not found:[/red] {escape(client_name)}"
+            )
+            not_found = True
+        else:
+            result = send_ipc_request(
+                "client.revoke", {"client_id": target.get("id")}
+            )
+            suffix = " (already revoked)" if result.get("already_revoked") else ""
+            console.print(
+                f"[bold green]Client revoked:[/bold green] "
+                f"ID {result.get('client_id')}{suffix}"
+            )
+    except ServiceUnavailableError as exc:
+        err_console.print(
+            f"[red]Service Error:[/red] {escape(str(exc))}\n"
+            "[dim]Start or restart the background service with 'dna service start' and try again.[/dim]"
+        )
+        revocation_failed = True
+    except IPCRemoteError as exc:
+        if exc.code == "CLIENT_NOT_FOUND":
+            err_console.print(
+                f"[red]Client not found:[/red] {escape(client_name)}"
+            )
+            not_found = True
+        else:
+            suffix = f" ({exc.code})" if exc.code else ""
+            err_console.print(f"[red]Error:[/red] {escape(exc.message)}{suffix}")
+            revocation_failed = True
+    except Exception as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        revocation_failed = True
+
+    config_failed = False
+    try:
+        resolved_config = cli_connect.resolve_client_config_path(
+            client_name, config_path
+        )
+        existed = resolved_config.exists()
+        cli_connect.remove_server_from_file(resolved_config)
+        if existed:
+            console.print(
+                f"Removed ProjectDNA MCP entry from: {escape(str(resolved_config))}"
+            )
+        else:
+            console.print(
+                f"[dim]No MCP config file found at: {escape(str(resolved_config))}[/dim]"
+            )
+    except (ValueError, cli_connect.ClientConfigError) as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        config_failed = True
+    except Exception as exc:
+        err_console.print(
+            f"[red]Error updating client config:[/red] {escape(str(exc))}"
+        )
+        config_failed = True
+
+    if not_found or revocation_failed or config_failed:
+        raise typer.Exit(code=1)
+
+
+@app.command(name="doctor")
+def doctor_cmd(
+    fix: bool = typer.Option(
+        False,
+        "--fix",
+        help=(
+            "Remove a stale service.json only when its recorded PID is dead "
+            "and writer.lock is not held"
+        ),
+    ),
+):
+    """Run read-only diagnostics for installation, service, and database health."""
+    report = doctor.collect_diagnostics(fix=fix)
+    typer.echo(doctor.render_report(report))
 
 
 @app.command(name="audit")
